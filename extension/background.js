@@ -7,6 +7,16 @@ const api = globalThis.browser ?? globalThis.chrome;
 const HOST = "com.hyperload.host";
 const DEFAULTS = { enabled: true, minSizeMB: 1 };
 
+/** Which browser this is, so the app can show where the extension is set up. */
+async function browserName() {
+  if (api.runtime.getBrowserInfo) return (await api.runtime.getBrowserInfo()).name; // "Firefox"
+  const brands = (navigator.userAgentData?.brands ?? []).map((b) => b.brand);
+  const known = { "Microsoft Edge": "Edge", Brave: "Brave", Opera: "Opera", Vivaldi: "Vivaldi", "Google Chrome": "Chrome" };
+  return Object.entries(known).find(([brand]) => brands.includes(brand))?.[1] ?? "Chromium";
+}
+
+const ping = async () => api.runtime.sendNativeMessage(HOST, { type: "ping", browser: await browserName() });
+
 const settings = async () => ({ ...DEFAULTS, ...(await api.storage.local.get(DEFAULTS)) });
 
 async function cookieHeader(url) {
@@ -61,11 +71,9 @@ api.downloads.onCreated.addListener(async (item) => {
 // Right-click "Download with HyperLoad" on links and media.
 api.runtime.onInstalled.addListener(({ reason }) => {
   // First install without the app: show where to get it.
-  if (reason === "install") {
-    api.runtime.sendNativeMessage(HOST, { type: "ping" }).catch(() =>
-      api.tabs.create({ url: "https://github.com/RahulRachhoya/hyperload/releases/latest" }),
-    );
-  }
+  ping().catch(() => {
+    if (reason === "install") api.tabs.create({ url: "https://github.com/RahulRachhoya/hyperload/releases/latest" });
+  });
   api.contextMenus.create({
     id: "hyperload",
     title: "Download with HyperLoad",
@@ -84,3 +92,6 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
     badge("!", "#ef4444");
   }
 });
+
+// Tell the app the extension is alive in this browser.
+api.runtime.onStartup.addListener(() => ping().catch(() => {}));

@@ -269,3 +269,15 @@ details.manual ol { margin: 6px 0; padding-left: 20px; display: flex; flex-direc
   .speed-panel { grid-template-columns: 1fr auto; }
   .speed-graph { grid-column: 1 / -1; order: 3; }
 }
+
+/* browser extension setup */
+.browser-list { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.browser-row { padding: 10px 14px; border-top: 1px solid var(--line); background: var(--surface); }
+.browser-row:first-child { border-top: 0; }
+.browser-line { display: flex; align-items: center; gap: 12px; }
+.browser-line b { flex: 1; font-weight: 600; }
+.state { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; }
+.state.ok { color: var(--good); }
+.steps { margin: 8px 0 2px; font-size: 13px; color: var(--muted); }
+.connect { display: flex; flex-direction: column; gap: 12px; border-color: var(--accent); }
+.connect-head { display: flex; justify-content: space-between; gap: 16px; }

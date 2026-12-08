@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, type Download, type EngineEvent, type PathStat, type Settings } from "./api";
+import { ConnectBanner } from "./Browsers";
 import { AddDialog, DownloadsPage, SpeedPanel, type Live } from "./Downloads";
 import { NetworkPage } from "./Network";
 import { SettingsPage } from "./Settings";
@@ -126,6 +127,7 @@ export default function App() {
       <main className="content">
         {page === "downloads" && (
           <>
+            <ConnectBanner onToast={showToast} />
             <SpeedPanel total={total} history={history} links={links} counts={counts} />
             <DownloadsPage downloads={downloads} live={live} onAdd={() => setAdding("")} onToast={showToast} />
           </>

@@ -1,6 +1,6 @@
 mod browser;
 
-pub use browser::{is_host_invocation, run_host};
+pub use browser::{is_host_invocation, register as register_browsers, run_host, unregister as unregister_browsers};
 
 use hyperload_engine::iface::NetIf;
 use hyperload_engine::store::{Download, Segment};
@@ -126,16 +126,25 @@ struct Integration {
     extension_dir: String,
 }
 
-#[tauri::command]
-fn browser_integration(app: AppHandle) -> Integration {
+/// The extension copy shipped with the app (in development, the one in the repository).
+fn extension_dir(app: &AppHandle) -> PathBuf {
     let bundled = app.path().resource_dir().ok().map(|d| d.join("extension"));
-    // In development the extension lives in the repository.
     let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extension");
     let dir = bundled.filter(|d| d.join("manifest.json").exists()).unwrap_or(dev);
-    Integration {
-        browsers: browser::status(),
-        extension_dir: dir.canonicalize().unwrap_or(dir).to_string_lossy().trim_start_matches(r"\\?\").into(),
-    }
+    let dir = dir.canonicalize().unwrap_or(dir);
+    PathBuf::from(dir.to_string_lossy().trim_start_matches(r"\\?\"))
+}
+
+#[tauri::command]
+fn browser_integration(app: AppHandle) -> Integration {
+    Integration { browsers: browser::status(), extension_dir: extension_dir(&app).to_string_lossy().into() }
+}
+
+/// "store" when the store listing opened; "manual" when the extensions page and the bundled
+/// folder opened instead.
+#[tauri::command]
+fn setup_extension(app: AppHandle, browser: String) -> Res<&'static str> {
+    browser::open_setup(&browser, &extension_dir(&app))
 }
 
 fn show_window(app: &AppHandle) {
@@ -259,6 +268,7 @@ pub fn run() {
             get_settings,
             save_settings,
             browser_integration,
+            setup_extension,
         ])
         .run(tauri::generate_context!())
         .expect("error while running HyperLoad");

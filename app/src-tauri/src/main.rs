@@ -8,5 +8,14 @@ fn main() {
         app_lib::run_host();
         return;
     }
+    // Run by the installer and uninstaller.
+    if args.iter().any(|a| a == "--register") {
+        let _ = app_lib::register_browsers();
+        return;
+    }
+    if args.iter().any(|a| a == "--unregister") {
+        app_lib::unregister_browsers();
+        return;
+    }
     app_lib::run();
 }

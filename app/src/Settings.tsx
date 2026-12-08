@@ -1,29 +1,23 @@
-import { useEffect, useState } from "react";
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
-import { openPath, openUrl } from "@tauri-apps/plugin-opener";
-import { api, type Integration, type Settings, type Theme } from "./api";
-import { RELEASES, STORES } from "./links";
+import { openPath } from "@tauri-apps/plugin-opener";
+import { api, type Settings, type Theme } from "./api";
+import { BrowserList, useIntegration } from "./Browsers";
 import { Icon, Toggle } from "./ui";
 
 const THEMES: [Theme, string, string][] = [["system", "System", "monitor"], ["light", "Light", "sun"], ["dark", "Dark", "moon"]];
 
 export function SettingsPage({ settings, onSaved, onToast }: { settings: Settings; onSaved: (s: Settings) => void; onToast: (m: string) => void }) {
-  const [integration, setIntegration] = useState<Integration | null>(null);
-  const refresh = () => api.integration().then(setIntegration).catch(() => {});
-  useEffect(() => void refresh(), []);
+  const integration = useIntegration();
 
   const save = async (patch: Partial<Settings>) => {
     onSaved({ ...settings, ...patch }); // feel instant; the reply below has the final values
     try {
       onSaved(await api.saveSettings({ ...settings, ...patch }));
-      if ("browserIntegration" in patch) refresh();
     } catch (e) {
       onToast(String(e));
     }
   };
 
-  const copy = (text: string) => navigator.clipboard.writeText(text).then(() => onToast("Copied"));
-  const stores = STORES.filter((s) => s.url);
 
   return (
     <>
@@ -88,48 +82,11 @@ export function SettingsPage({ settings, onSaved, onToast }: { settings: Setting
         </div>
         <div className="setting">
           <div>
-            <b>Get the browser extension</b>
-            <span className="muted">Install it once in each browser you use. It works in Chrome, Edge, Firefox, Brave, Opera and Vivaldi.</span>
+            <b>Browser extension</b>
+            <span className="muted">Add it once in each browser you use.</span>
           </div>
-          {stores.length > 0 && (
-            <div className="store-row">
-              {stores.map((s) => (
-                <button key={s.browser} className="btn" title={s.note} onClick={() => openUrl(s.url).catch((e) => onToast(String(e)))}>
-                  <Icon name="store" size={15} /> {s.browser}
-                </button>
-              ))}
-            </div>
-          )}
         </div>
-        {integration && (
-          <>
-            <div className="browser-grid" aria-label="Browsers this app is registered with">
-              {integration.browsers.map((b) => (
-                <span key={b.browser} className={`browser ${b.registered ? "ok" : ""}`}>
-                  <Icon name={b.registered ? "check" : "x"} size={13} /> {b.browser}
-                </span>
-              ))}
-            </div>
-            <details className="manual" open={stores.length === 0}>
-              <summary>Install the extension manually</summary>
-              <ol>
-                <li>
-                  Download <b>hyperload-extension.zip</b> from the{" "}
-                  <a href="#" onClick={(e) => { e.preventDefault(); openUrl(RELEASES); }}>latest release</a> and unzip it, or use the folder below.
-                </li>
-                <li>Chrome, Edge, Brave, Opera, Vivaldi: open the extensions page, turn on <b>Developer mode</b>, click <b>Load unpacked</b> and pick the folder.</li>
-                <li>Firefox: open <span className="mono">about:debugging</span> → This Firefox → <b>Load Temporary Add-on</b> and pick <span className="mono">manifest.json</span>.</li>
-                <li>
-                  <div className="field-row">
-                    <span className="mono path">{integration.extensionDir}</span>
-                    <button className="btn" onClick={() => copy(integration.extensionDir)}><Icon name="copy" size={15} /> Copy</button>
-                    <button className="btn" onClick={() => openPath(integration.extensionDir).catch((e) => onToast(String(e)))}><Icon name="folder" size={15} /> Open</button>
-                  </div>
-                </li>
-              </ol>
-            </details>
-          </>
-        )}
+        {integration ? <BrowserList integration={integration} onToast={onToast} /> : <p className="muted">Looking for browsers…</p>}
       </section>
     </>
   );

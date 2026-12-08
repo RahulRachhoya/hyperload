@@ -60,8 +60,16 @@ export interface Settings {
   showOnBrowserDownload: boolean;
 }
 
+export interface BrowserStatus {
+  browser: string;
+  installed: boolean;
+  registered: boolean;
+  connected: boolean;
+  store: boolean;
+}
+
 export interface Integration {
-  browsers: { browser: string; registered: boolean }[];
+  browsers: BrowserStatus[];
   extensionDir: string;
 }
 
@@ -80,4 +88,5 @@ export const api = {
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
   integration: () => invoke<Integration>("browser_integration"),
+  setupExtension: (browser: string) => invoke<"store" | "manual">("setup_extension", { browser }),
 };
