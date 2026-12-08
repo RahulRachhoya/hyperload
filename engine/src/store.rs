@@ -69,6 +69,11 @@ CREATE TABLE segments(
   interface TEXT
 );
 CREATE INDEX segments_download ON segments(download_id);
+"#, r#"
+CREATE TABLE interfaces(
+  id TEXT PRIMARY KEY,
+  enabled INTEGER NOT NULL
+);
 "#];
 
 const DL_COLS: &str = "id, url, dest_dir, filename, size, etag, last_modified, ranges, status, error, final_path,
@@ -210,6 +215,21 @@ impl Store {
 
     pub fn delete(&self, id: i64) -> Result<()> {
         self.c().execute("DELETE FROM downloads WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// User on/off choices per adapter id; adapters never touched use the default.
+    pub fn interface_prefs(&self) -> Result<std::collections::HashMap<String, bool>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT id, enabled FROM interfaces")?;
+        Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_interface_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        self.c().execute(
+            "INSERT INTO interfaces(id, enabled) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET enabled = ?2",
+            params![id, enabled],
+        )?;
         Ok(())
     }
 

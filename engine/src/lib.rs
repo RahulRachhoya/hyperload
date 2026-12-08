@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod iface;
 pub mod net;
 pub mod probe;
 pub mod store;

@@ -7,6 +7,8 @@ const USAGE: &str = "usage:
   hyperload resume <id>
   hyperload cancel <id>
   hyperload list
+  hyperload interfaces [--test <url>]   list adapters; --test measures each one alone
+  hyperload enable|disable <name>       use an adapter for downloads or not
 
 Ctrl+C pauses a running download. Database: %LOCALAPPDATA%\\HyperLoad\\hyperload.db (override with HYPERLOAD_DB).";
 
@@ -50,6 +52,40 @@ async fn run() -> Result<()> {
             watch(&engine, id, events).await
         }
         Some("cancel") => engine.cancel(id_arg()?).await,
+        Some(cmd @ ("enable" | "disable")) => {
+            let name = args.get(1).context(USAGE)?;
+            let i = engine.set_interface_enabled(name, cmd == "enable")?;
+            println!("{} {cmd}d", i.name);
+            Ok(())
+        }
+        Some("interfaces") => {
+            let all = engine.interfaces()?;
+            for i in &all {
+                println!(
+                    "{:<3} {:<28} {:<9} {:<26} {}{}{}",
+                    if i.enabled { "on" } else { "off" },
+                    i.name,
+                    i.kind,
+                    i.ip.map_or("-".into(), |ip| ip.to_string()),
+                    if i.usable() { "connected" } else if i.up { "no gateway" } else { "down" },
+                    if i.default_route { ", default route" } else { "" },
+                    if i.physical { "" } else { ", virtual" },
+                );
+            }
+            if let Some(url) = flag("--test") {
+                net::check_url(&url.parse().context("invalid URL")?)?;
+                for i in all.iter().filter(|i| i.usable()) {
+                    print!("testing {:<28} ", i.name);
+                    use std::io::Write;
+                    let _ = std::io::stdout().flush();
+                    match speed_test(&url, i.ip).await {
+                        Ok(bps) => println!("{}/s", human(bps)),
+                        Err(e) => println!("failed: {e:#}"),
+                    }
+                }
+            }
+            Ok(())
+        }
         Some("list") => {
             for d in engine.store().list()? {
                 let size = d.size.map_or("?".into(), human);
@@ -73,9 +109,11 @@ async fn watch(engine: &Engine, id: i64, mut events: tokio::sync::broadcast::Rec
                 return Ok(());
             }
             ev = events.recv() => match ev {
-                Ok(Event::Progress { id: i, downloaded, total, speed_bps, active }) if i == id => {
+                Ok(Event::Progress { id: i, downloaded, total, speed_bps, active, paths }) if i == id => {
                     let pct = total.filter(|&t| t > 0).map_or(String::new(), |t| format!(" {:5.1}%", downloaded as f64 * 100.0 / t as f64));
-                    print!("\r{}{pct}  {}/s  {active} connections      ", human(downloaded), human(speed_bps));
+                    let per: Vec<String> = paths.iter().map(|p| format!("{} {}/s x{}", p.name, human(p.speed_bps), p.connections)).collect();
+                    let per = if paths.len() > 1 { format!("  [{}]", per.join(" | ")) } else { String::new() };
+                    print!("\r{}{pct}  {}/s  {active} conn{per}      ", human(downloaded), human(speed_bps));
                     use std::io::Write;
                     let _ = std::io::stdout().flush();
                 }
@@ -92,6 +130,23 @@ async fn watch(engine: &Engine, id: i64, mut events: tokio::sync::broadcast::Rec
             }
         }
     }
+}
+
+/// Download from `url` for a few seconds through one local address and report the rate.
+async fn speed_test(url: &str, ip: Option<std::net::IpAddr>) -> Result<u64> {
+    let client = net::client(ip)?;
+    let start = std::time::Instant::now();
+    let mut resp = client.get(url).send().await?.error_for_status()?;
+    let mut got = 0u64;
+    let window = std::time::Duration::from_secs(8);
+    while start.elapsed() < window {
+        match tokio::time::timeout(window.saturating_sub(start.elapsed()), resp.chunk()).await {
+            Ok(Ok(Some(c))) => got += c.len() as u64,
+            Ok(Ok(None)) | Err(_) => break,
+            Ok(Err(e)) => return Err(e.into()),
+        }
+    }
+    Ok((got as f64 / start.elapsed().as_secs_f64()) as u64)
 }
 
 fn db_path() -> PathBuf {

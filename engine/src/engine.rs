@@ -1,5 +1,6 @@
 //! Job lifecycle: probe, plan, parallel segment workers, checkpointing, finalization.
 
+use crate::iface::{self, NetIf};
 use crate::net;
 use crate::probe::{self, Probe};
 use crate::store::{self, Download, Store};
@@ -9,7 +10,8 @@ use reqwest::{Client, StatusCode, Url};
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -29,6 +31,9 @@ pub struct Config {
     pub max_retries: u32,
     /// Progress event and checkpoint interval.
     pub tick: Duration,
+    /// Network paths as (label, local address to bind). `None` discovers adapters and follows the
+    /// user's on/off choices; an empty list uses the OS default route only.
+    pub paths: Option<Vec<(String, IpAddr)>>,
 }
 
 impl Default for Config {
@@ -39,15 +44,31 @@ impl Default for Config {
             min_split: 1 << 20,
             max_retries: 5,
             tick: Duration::from_millis(500),
+            paths: None,
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum Event {
-    Progress { id: i64, downloaded: u64, total: Option<u64>, speed_bps: u64, active: usize },
+    Progress { id: i64, downloaded: u64, total: Option<u64>, speed_bps: u64, active: usize, paths: Vec<PathStat> },
     State { id: i64, status: String, error: Option<String> },
 }
+
+/// Per network path numbers for one download. `id` is empty for the OS default route.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathStat {
+    pub id: String,
+    pub name: String,
+    pub connections: usize,
+    pub bytes: u64,
+    pub speed_bps: u64,
+}
+
+/// How long a path that kept failing sits out before it is tried again.
+const PATH_COOLDOWN: Duration = Duration::from_secs(20);
+/// How often adapters are re-checked and idle paths refilled with workers.
+const PATH_CHECK: Duration = Duration::from_secs(3);
 
 const PENDING: u8 = 0;
 const ACTIVE: u8 = 1;
@@ -76,8 +97,17 @@ struct Job {
     segs: Vec<Seg>,
     /// Which pieces a worker has taken (or finished).
     claimed: Mutex<Vec<bool>>,
-    /// Live workers; a throttled worker may only quit while others keep going.
-    workers: AtomicUsize,
+    /// Per network path: live workers, limits and byte counts.
+    paths: Mutex<HashMap<String, PathState>>,
+}
+
+struct PathState {
+    name: String,
+    live: usize,
+    /// Max workers; lowered when the server rate-limits.
+    cap: usize,
+    failed_at: Option<Instant>,
+    bytes: u64,
 }
 
 #[derive(Clone)]
@@ -110,6 +140,51 @@ impl Engine {
 
     pub fn store(&self) -> &Store {
         &self.0.store
+    }
+
+    /// Adapters with the user's on/off choices applied.
+    pub fn interfaces(&self) -> Result<Vec<NetIf>> {
+        let prefs = self.0.store.interface_prefs()?;
+        let mut all = iface::discover();
+        for i in &mut all {
+            if let Some(&on) = prefs.get(&i.id) {
+                i.enabled = on;
+            }
+        }
+        Ok(all)
+    }
+
+    /// Turn an adapter on or off for downloads, by id or display name.
+    pub fn set_interface_enabled(&self, id_or_name: &str, on: bool) -> Result<NetIf> {
+        let mut i = self
+            .interfaces()?
+            .into_iter()
+            .find(|i| i.id == id_or_name || i.name.eq_ignore_ascii_case(id_or_name))
+            .with_context(|| format!("no network interface named '{id_or_name}'"))?;
+        self.0.store.set_interface_enabled(&i.id, on)?;
+        i.enabled = on;
+        Ok(i)
+    }
+
+    /// Paths to download over right now: (id, display name, address to bind, or None for the
+    /// OS default route). One enabled adapter that already holds the default route needs no binding.
+    fn paths(&self) -> Result<Vec<(String, String, Option<IpAddr>)>> {
+        if let Some(fixed) = &self.0.cfg.paths {
+            if fixed.is_empty() {
+                return Ok(vec![(String::new(), "default route".into(), None)]);
+            }
+            return Ok(fixed.iter().map(|(id, ip)| (id.clone(), id.clone(), Some(*ip))).collect());
+        }
+        let all = self.interfaces()?;
+        let on: Vec<&NetIf> = all.iter().filter(|i| i.enabled && i.usable()).collect();
+        match on.as_slice() {
+            [] => {
+                ensure!(!all.iter().any(NetIf::usable), "every connected network interface is disabled for downloads");
+                Ok(vec![(String::new(), "default route".into(), None)])
+            }
+            [one] if one.default_route => Ok(vec![(one.id.clone(), one.name.clone(), None)]),
+            many => Ok(many.iter().map(|i| (i.id.clone(), i.name.clone(), i.ip)).collect()),
+        }
     }
 
     pub fn is_running(&self, id: i64) -> bool {
@@ -290,7 +365,7 @@ impl Engine {
             ranges: p.ranges,
             validator: Probe::validator(p.etag.as_deref(), p.last_modified.as_deref()),
             claimed: Mutex::new(vec![false; segs.len()]),
-            workers: AtomicUsize::new(0),
+            paths: Mutex::new(HashMap::new()),
             segs,
         });
 
@@ -301,37 +376,96 @@ impl Engine {
             let mut saved = saved.clone();
             ticker.spawn(async move {
                 let (mut last, mut at, mut speed) = (base + job.done(), Instant::now(), 0.0);
+                let mut path_speed: HashMap<String, (u64, f64)> = HashMap::new();
+                let ema = |old: f64, new: f64| if old == 0.0 { new } else { 0.7 * old + 0.3 * new };
                 loop {
                     tokio::time::sleep(me.0.cfg.tick).await;
                     let _ = me.checkpoint(&job, &mut saved);
                     let now = base + job.done();
-                    let rate = now.saturating_sub(last) as f64 / at.elapsed().as_secs_f64();
-                    speed = if speed == 0.0 { rate } else { 0.7 * speed + 0.3 * rate };
+                    let secs = at.elapsed().as_secs_f64();
+                    speed = ema(speed, now.saturating_sub(last) as f64 / secs);
                     (last, at) = (now, Instant::now());
-                    let active = job.segs.iter().filter(|s| s.state.load(Relaxed) == ACTIVE).count();
-                    let _ = me.0.events.send(Event::Progress { id, downloaded: now, total: job.size, speed_bps: speed as u64, active });
+                    let mut paths: Vec<PathStat> = job
+                        .paths()
+                        .iter()
+                        .map(|(pid, p)| {
+                            let (prev, sp) = path_speed.entry(pid.clone()).or_insert((p.bytes, 0.0));
+                            *sp = ema(*sp, p.bytes.saturating_sub(*prev) as f64 / secs);
+                            *prev = p.bytes;
+                            PathStat { id: pid.clone(), name: p.name.clone(), connections: p.live, bytes: p.bytes, speed_bps: *sp as u64 }
+                        })
+                        .collect();
+                    paths.sort_by(|a, b| a.name.cmp(&b.name));
+                    let active = paths.iter().map(|p| p.connections).sum();
+                    let _ = me.0.events.send(Event::Progress { id, downloaded: now, total: job.size, speed_bps: speed as u64, active, paths });
                 }
             });
         }
 
+        // Every PATH_CHECK, re-read the adapters and top each path up to its worker count. Paths
+        // that failed sit out a cooldown; workers that leave (rate limits, dead links) hand their
+        // piece back, and someone on another path picks it up.
+        let cfg = &self.0.cfg;
+        let mut clients: HashMap<String, (Option<IpAddr>, Client)> = HashMap::new();
         let mut workers = JoinSet::new();
-        let mut want = self.0.cfg.workers.min(job.segs.len());
-        let mut res = Ok(());
-        // Workers that hit rate limits hand their segment back and quit; if the last one leaves
-        // segments behind (an exit race), start another and carry on.
-        while res.is_ok() && want > 0 {
-            job.workers.store(want, Relaxed);
-            for _ in 0..want {
-                workers.spawn(worker(job.clone(), self.0.client.clone(), None, self.0.cfg.max_retries));
-            }
-            while let Some(r) = workers.join_next().await {
-                if let Err(e) = r.map_err(|e| anyhow!(e)).and_then(|r| r) {
-                    res = Err(e);
-                    break;
+        let mut check = tokio::time::interval(PATH_CHECK);
+        let mut stalled_since: Option<Instant> = None;
+        let res: Result<()> = 'run: loop {
+            tokio::select! {
+                _ = check.tick() => {
+                    if !job.claimed().contains(&false) {
+                        if workers.is_empty() {
+                            break 'run Ok(());
+                        }
+                        continue;
+                    }
+                    let paths = match self.paths() {
+                        Ok(p) => p,
+                        Err(e) if workers.is_empty() => break 'run Err(e),
+                        Err(_) => continue,
+                    };
+                    let per = if paths.len() <= 1 { cfg.workers } else { cfg.workers.div_ceil(paths.len()).max(2) };
+                    for (pid, name, ip) in paths {
+                        let n = job.room(&pid, &name, per);
+                        if n == 0 {
+                            continue;
+                        }
+                        let client = match clients.get(&pid) {
+                            Some((cip, c)) if *cip == ip => c.clone(),
+                            _ => {
+                                let c = match ip {
+                                    None => self.0.client.clone(),
+                                    Some(_) => match net::client(ip) {
+                                        Ok(c) => c,
+                                        Err(e) => break 'run Err(e),
+                                    },
+                                };
+                                clients.insert(pid.clone(), (ip, c.clone()));
+                                c
+                            }
+                        };
+                        for _ in 0..n {
+                            workers.spawn(worker(job.clone(), client.clone(), pid.clone(), cfg.max_retries));
+                        }
+                    }
+                    if workers.is_empty() {
+                        if stalled_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(60) {
+                            break 'run Err(anyhow!("no working network path for 60 seconds"));
+                        }
+                    } else {
+                        stalled_since = None;
+                    }
+                }
+                Some(r) = workers.join_next() => {
+                    if let Err(e) = r.map_err(|e| anyhow!(e)).and_then(|r| r) {
+                        break 'run Err(e);
+                    }
+                    if workers.is_empty() {
+                        check.reset_immediately();
+                    }
                 }
             }
-            want = job.claimed().iter().any(|c| !c) as usize;
-        }
+        };
         // Wait for both to stop so the final checkpoint can't be overwritten by a stale one.
         workers.shutdown().await;
         ticker.shutdown().await;
@@ -428,14 +562,55 @@ impl Job {
         })
     }
 
+    fn paths(&self) -> std::sync::MutexGuard<'_, HashMap<String, PathState>> {
+        self.paths.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Register `pid` and reserve room for new workers on it (0 while cooling down).
+    fn room(&self, pid: &str, name: &str, cap: usize) -> usize {
+        let unclaimed = self.claimed().iter().filter(|c| !**c).count();
+        let mut m = self.paths();
+        let p = m.entry(pid.to_owned()).or_insert_with(|| PathState { name: name.to_owned(), live: 0, cap, failed_at: None, bytes: 0 });
+        if p.failed_at.is_some_and(|t| t.elapsed() < PATH_COOLDOWN) {
+            return 0;
+        }
+        let n = p.cap.saturating_sub(p.live).min(unclaimed);
+        p.live += n;
+        n
+    }
+
+    /// The server rate-limited us: lower this path's worker count and let this worker go,
+    /// unless it is the last one standing.
+    fn shed(&self, pid: &str) -> bool {
+        let mut m = self.paths();
+        if m.values().map(|p| p.live).sum::<usize>() <= 1 {
+            return false;
+        }
+        let p = m.get_mut(pid).expect("registered path");
+        p.cap = p.live.saturating_sub(1).max(1);
+        true
+    }
+
+    /// This path keeps failing: bench it for a cooldown if another path is available. That path
+    /// may have no workers left (they finished everything else); the supervisor starts new ones.
+    fn abandon(&self, pid: &str) -> bool {
+        let mut m = self.paths();
+        let benched = |p: &PathState| p.failed_at.is_some_and(|t| t.elapsed() < PATH_COOLDOWN);
+        if !m.iter().any(|(id, p)| id != pid && !benched(p)) {
+            return false;
+        }
+        m.get_mut(pid).expect("registered path").failed_at = Some(Instant::now());
+        true
+    }
+
     fn release(&self, i: usize) {
         self.segs[i].state.store(PENDING, Relaxed);
         self.claimed()[i] = false;
     }
 
-    fn activate(&self, i: usize, iface: &Option<String>) {
+    fn activate(&self, i: usize, pid: &str) {
         self.segs[i].state.store(ACTIVE, Relaxed);
-        *self.segs[i].iface.lock().unwrap_or_else(|e| e.into_inner()) = iface.clone();
+        *self.segs[i].iface.lock().unwrap_or_else(|e| e.into_inner()) = (!pid.is_empty()).then(|| pid.to_owned());
     }
 }
 
@@ -471,34 +646,36 @@ fn net_err(e: reqwest::Error) -> SegErr {
 }
 
 /// Claim pieces and stream them until nothing is left to claim.
-async fn worker(job: Arc<Job>, client: Client, iface: Option<String>, max_retries: u32) -> Result<()> {
-    let res = work(&job, &client, iface, max_retries).await;
-    job.workers.fetch_sub(1, Relaxed);
+async fn worker(job: Arc<Job>, client: Client, pid: String, max_retries: u32) -> Result<()> {
+    let res = work(&job, &client, &pid, max_retries).await;
+    if let Some(p) = job.paths().get_mut(&pid) {
+        p.live -= 1;
+    }
     res
 }
 
-async fn work(job: &Job, client: &Client, iface: Option<String>, max_retries: u32) -> Result<()> {
+async fn work(job: &Job, client: &Client, pid: &str, max_retries: u32) -> Result<()> {
     while let Some(mut cur) = job.claim_new() {
-        job.activate(cur, &iface);
+        job.activate(cur, pid);
         let mut failures = 0;
         loop {
             let before = job.done();
-            match fetch(job, client, &mut cur, &iface).await {
+            match fetch(job, client, &mut cur, pid).await {
                 Ok(()) => break,
                 Err(SegErr::Fatal(e)) => {
                     job.segs[cur].state.store(FAILED, Relaxed);
                     return Err(e);
                 }
-                Err(SegErr::Throttled(..))
-                    if job.workers.try_update(Relaxed, Relaxed, |n| (n > 1).then(|| n - 1)).is_ok() =>
-                {
-                    // Give the piece back and leave; the remaining connections finish the file.
-                    job.workers.fetch_add(1, Relaxed); // `worker` decrements on exit
-                    job.release(cur);
+                Err(SegErr::Throttled(..)) if job.shed(pid) => {
+                    job.release(cur); // the remaining connections finish the file
                     return Ok(());
                 }
                 Err(SegErr::Retry(after, e) | SegErr::Throttled(after, e)) => {
                     failures = if job.done() > before { 1 } else { failures + 1 };
+                    if failures >= 2 && job.abandon(pid) {
+                        job.release(cur); // failover: another path takes this piece
+                        return Ok(());
+                    }
                     if failures > max_retries {
                         job.segs[cur].state.store(FAILED, Relaxed);
                         return Err(e.context(format!("gave up after {max_retries} retries")));
@@ -519,7 +696,7 @@ fn backoff(attempt: u32) -> Duration {
 /// Stream from piece `*cur` onward in one request, rolling into each following piece while it is
 /// unclaimed. Long-lived streams matter: TCP needs seconds to reach full speed on far-away servers.
 /// Returns Ok once `*cur` is done and the next piece belongs to someone else (or the file ended).
-async fn fetch(job: &Job, client: &Client, cur: &mut usize, iface: &Option<String>) -> Result<(), SegErr> {
+async fn fetch(job: &Job, client: &Client, cur: &mut usize, pid: &str) -> Result<(), SegErr> {
     let seg = &job.segs[*cur];
     if !job.ranges {
         seg.done.store(0, Relaxed); // no ranges: every attempt restarts from byte 0
@@ -568,7 +745,7 @@ async fn fetch(job: &Job, client: &Client, cur: &mut usize, iface: &Option<Strin
             Ok(Some(c)) => c,
             Ok(None) => break,
             Err(e) => {
-                write(&mut file, &mut buf, &job.segs[*cur]).await?; // keep what arrived
+                write(&mut file, &mut buf, job, *cur, pid).await?; // keep what arrived
                 return Err(net_err(e));
             }
         };
@@ -580,21 +757,21 @@ async fn fetch(job: &Job, client: &Client, cur: &mut usize, iface: &Option<Strin
             buf.extend_from_slice(&data[..take]);
             data = &data[take..];
             if buf.len() >= WRITE_BUF || take as u64 == left {
-                write(&mut file, &mut buf, seg).await?;
+                write(&mut file, &mut buf, job, *cur, pid).await?;
             }
             if take as u64 == left {
                 seg.state.store(DONE, Relaxed);
                 match job.claim_next(*cur) {
                     Some(next) => {
                         *cur = next;
-                        job.activate(next, iface);
+                        job.activate(next, pid);
                     }
                     None => return Ok(()), // dropping the response closes this stream
                 }
             }
         }
     }
-    write(&mut file, &mut buf, &job.segs[*cur]).await?;
+    write(&mut file, &mut buf, job, *cur, pid).await?;
     let seg = &job.segs[*cur];
     match seg.end {
         None => {
@@ -605,13 +782,16 @@ async fn fetch(job: &Job, client: &Client, cur: &mut usize, iface: &Option<Strin
     }
 }
 
-async fn write(file: &mut tokio::fs::File, buf: &mut Vec<u8>, seg: &Seg) -> Result<(), SegErr> {
+async fn write(file: &mut tokio::fs::File, buf: &mut Vec<u8>, job: &Job, i: usize, pid: &str) -> Result<(), SegErr> {
     if buf.is_empty() {
         return Ok(());
     }
     file.write_all(buf).await.map_err(fatal)?;
     file.flush().await.map_err(fatal)?;
-    seg.done.fetch_add(buf.len() as u64, Relaxed);
+    job.segs[i].done.fetch_add(buf.len() as u64, Relaxed);
+    if let Some(p) = job.paths().get_mut(pid) {
+        p.bytes += buf.len() as u64;
+    }
     buf.clear();
     Ok(())
 }

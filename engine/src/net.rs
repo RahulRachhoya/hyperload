@@ -53,18 +53,28 @@ pub fn redact(url: &str) -> String {
     }
 }
 
-struct SafeResolver;
+/// Drops blocked addresses, and addresses of the other IP family when sockets are bound:
+/// an IPv4-bound client handed an IPv6 address would silently connect unbound.
+struct SafeResolver {
+    family: Option<bool>, // Some(true) = IPv4 only, Some(false) = IPv6 only
+}
 
 impl Resolve for SafeResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
+        let family = self.family;
         Box::pin(async move {
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await?
-                .filter(|a| !blocked(a.ip()))
+                .filter(|a| !blocked(a.ip()) && family.is_none_or(|v4| a.is_ipv4() == v4))
                 .collect();
             if addrs.is_empty() {
-                return Err(format!("{host} resolves only to blocked addresses").into());
+                let fam = match family {
+                    Some(true) => " IPv4",
+                    Some(false) => " IPv6",
+                    None => "",
+                };
+                return Err(format!("{host} has no usable{fam} address").into());
             }
             Ok(Box::new(addrs.into_iter()) as Addrs)
         })
@@ -83,7 +93,7 @@ pub fn client(local: Option<IpAddr>) -> Result<Client> {
         }
     });
     let mut b = Client::builder()
-        .dns_resolver(SafeResolver)
+        .dns_resolver(SafeResolver { family: local.map(|ip| ip.is_ipv4()) })
         .redirect(policy)
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))

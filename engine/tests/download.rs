@@ -1,7 +1,10 @@
 //! End-to-end tests against a local HTTP server that misbehaves on demand.
 
 use hyperload_engine::{Config, Engine, Event, store};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
@@ -21,7 +24,12 @@ struct Server {
     flaky_left: AtomicUsize,
     cut_left: AtomicUsize,
     inflight: AtomicUsize,
+    by_peer: Mutex<HashMap<IpAddr, u64>>,
 }
+
+const PATH_B: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+/// `/kill2` cuts every connection from PATH_B once it has received this much.
+const KILL_AFTER: u64 = 400_000;
 
 async fn serve() -> (String, Arc<Server>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -30,14 +38,14 @@ async fn serve() -> (String, Arc<Server>) {
     let s2 = s.clone();
     tokio::spawn(async move {
         loop {
-            let (c, _) = l.accept().await.unwrap();
-            tokio::spawn(handle(c, s2.clone()));
+            let (c, peer) = l.accept().await.unwrap();
+            tokio::spawn(handle(c, peer.ip(), s2.clone()));
         }
     });
     (base, s)
 }
 
-async fn handle(mut c: TcpStream, s: Arc<Server>) {
+async fn handle(mut c: TcpStream, peer: IpAddr, s: Arc<Server>) {
     let mut req = Vec::new();
     let mut b = [0u8; 1024];
     while !req.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -64,6 +72,11 @@ async fn handle(mut c: TcpStream, s: Arc<Server>) {
     let send = |status: &str, headers: String, body: Vec<u8>, cut: bool| {
         (format!("HTTP/1.1 {status}\r\nConnection: close\r\n{headers}\r\n"), body, cut)
     };
+    let killed = path.starts_with("/kill2") && peer == PATH_B;
+    let sent = |s: &Server| *s.by_peer.lock().unwrap().get(&peer).unwrap_or(&0);
+    if killed && sent(&s) > KILL_AFTER {
+        return; // this path is "down": drop the connection without answering
+    }
     let limited = path.starts_with("/limit") && !is_probe;
     if limited {
         s.inflight.fetch_add(1, SeqCst);
@@ -96,6 +109,10 @@ async fn handle(mut c: TcpStream, s: Arc<Server>) {
         if c.write_all(chunk).await.is_err() {
             return;
         }
+        *s.by_peer.lock().unwrap().entry(peer).or_default() += chunk.len() as u64;
+        if killed && sent(&s) > KILL_AFTER {
+            return;
+        }
         if slow {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
@@ -114,8 +131,16 @@ fn tmp_dir(name: &str) -> PathBuf {
 }
 
 fn engine(dir: &PathBuf) -> Engine {
-    let cfg = Config { workers: 4, segment_size: 256 * 1024, min_split: 64 * 1024, tick: Duration::from_millis(50), ..Config::default() };
+    engine_with(dir, Some(vec![]))
+}
+
+fn engine_with(dir: &PathBuf, paths: Option<Vec<(String, IpAddr)>>) -> Engine {
+    let cfg = Config { workers: 4, segment_size: 256 * 1024, min_split: 64 * 1024, tick: Duration::from_millis(50), paths, ..Config::default() };
     Engine::new(&dir.join("db.sqlite"), cfg).unwrap()
+}
+
+fn two_paths() -> Option<Vec<(String, IpAddr)>> {
+    Some(vec![("A".into(), IpAddr::V4(Ipv4Addr::LOCALHOST)), ("B".into(), PATH_B)])
 }
 
 /// Wait for a terminal state; returns (status, error).
@@ -313,4 +338,46 @@ async fn local_throughput() {
         assert_eq!(std::fs::metadata(e.store().get(id).unwrap().final_path.unwrap()).unwrap().len(), BIG_SIZE);
         println!("{workers} worker(s): {:.0} MiB/s", BIG_SIZE as f64 / secs / 1048576.0);
     }
+}
+
+#[tokio::test]
+async fn splits_work_across_two_paths() {
+    let (base, s) = serve().await;
+    let dir = tmp_dir("twopaths");
+    let e = engine_with(&dir, two_paths());
+    let mut rx = e.subscribe();
+    let id = e.add(&format!("{base}/file.bin?slow"), &dir).await.unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let r = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match rx.recv().await {
+                Ok(Event::Progress { paths, .. }) => seen.extend(paths.into_iter().filter(|p| p.connections > 0).map(|p| p.name)),
+                Ok(Event::State { status, error, .. }) if status != store::DOWNLOADING => return (status, error),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(r.0, store::COMPLETED, "{r:?}");
+    assert_eq!(saved(&e, id), data(0, SIZE));
+    let by_peer = s.by_peer.lock().unwrap().clone();
+    assert!(by_peer.len() == 2 && by_peer.values().all(|&b| b > 256 * 1024), "{by_peer:?}");
+    assert_eq!(seen, ["A".to_string(), "B".to_string()].into());
+    let segs = e.store().segments(id).unwrap();
+    assert!(segs.iter().any(|g| g.interface.as_deref() == Some("A")) && segs.iter().any(|g| g.interface.as_deref() == Some("B")));
+}
+
+#[tokio::test]
+async fn fails_over_when_a_path_dies() {
+    let (base, s) = serve().await;
+    let dir = tmp_dir("failover");
+    let e = engine_with(&dir, two_paths());
+    let mut rx = e.subscribe();
+    let id = e.add(&format!("{base}/kill2.bin?slow"), &dir).await.unwrap();
+    let r = finished(&mut rx).await;
+    assert_eq!(r.0, store::COMPLETED, "{r:?}");
+    assert_eq!(saved(&e, id), data(0, SIZE));
+    let b = s.by_peer.lock().unwrap().get(&PATH_B).copied().unwrap_or(0);
+    assert!(b > 0 && b < SIZE / 2, "path B carried {b} bytes");
 }
