@@ -1,6 +1,6 @@
 [package]
 name = "hyperload-app"
-version = "0.1.1"
+version = "0.1.2"
 description = "HyperLoad multi-connection download manager"
 edition = "2024"
 
