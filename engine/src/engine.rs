@@ -69,7 +69,9 @@ pub struct PathStat {
 }
 
 /// How long a path that kept failing sits out before it is tried again.
+/// First bench for a failing path; doubles each time it fails again, until it delivers data.
 const PATH_COOLDOWN: Duration = Duration::from_secs(20);
+const MAX_PATH_COOLDOWN: Duration = Duration::from_secs(300);
 /// How often adapters are re-checked and idle paths refilled with workers.
 const PATH_CHECK: Duration = Duration::from_secs(3);
 
@@ -118,7 +120,16 @@ struct PathState {
     /// Max workers; lowered when the server rate-limits.
     cap: usize,
     failed_at: Option<Instant>,
+    /// Benches in a row without delivering data (some networks cannot reach some servers at all).
+    strikes: u32,
     bytes: u64,
+}
+
+impl PathState {
+    fn benched(&self) -> bool {
+        let cooldown = PATH_COOLDOWN.saturating_mul(1 << self.strikes.saturating_sub(1).min(4)).min(MAX_PATH_COOLDOWN);
+        self.failed_at.is_some_and(|t| t.elapsed() < cooldown)
+    }
 }
 
 #[derive(Clone)]
@@ -531,8 +542,11 @@ impl Engine {
                         Err(e) if workers.is_empty() => break 'run Err(e),
                         Err(_) => continue,
                     };
+                    // Share connections among the paths that work right now, so a path that
+                    // cannot reach this server does not leave the others with half the workers.
                     let workers_cfg = self.0.workers.load(Relaxed);
-                    let per = if paths.len() <= 1 { workers_cfg } else { workers_cfg.div_ceil(paths.len()).max(2) };
+                    let working = paths.iter().filter(|(pid, ..)| !job.benched(pid)).count();
+                    let per = if working <= 1 { workers_cfg } else { workers_cfg.div_ceil(working).max(2) };
                     for (pid, name, ip) in paths {
                         let n = job.room(&pid, &name, per);
                         if n == 0 {
@@ -733,15 +747,26 @@ impl Job {
         self.paths.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Register `pid` and reserve room for new workers on it (0 while cooling down).
-    fn room(&self, pid: &str, name: &str, cap: usize) -> usize {
+    fn benched(&self, pid: &str) -> bool {
+        self.paths().get(pid).is_some_and(PathState::benched)
+    }
+
+    /// Register `pid` and reserve room for new workers on it, up to `want` (0 while benched).
+    fn room(&self, pid: &str, name: &str, want: usize) -> usize {
         let unclaimed = self.unclaimed();
         let mut m = self.paths();
-        let p = m.entry(pid.to_owned()).or_insert_with(|| PathState { name: name.to_owned(), live: 0, cap, failed_at: None, bytes: 0 });
-        if p.failed_at.is_some_and(|t| t.elapsed() < PATH_COOLDOWN) {
+        let p = m.entry(pid.to_owned()).or_insert_with(|| PathState {
+            name: name.to_owned(),
+            live: 0,
+            cap: usize::MAX,
+            failed_at: None,
+            strikes: 0,
+            bytes: 0,
+        });
+        if p.benched() {
             return 0;
         }
-        let n = p.cap.saturating_sub(p.live).min(unclaimed);
+        let n = want.min(p.cap).saturating_sub(p.live).min(unclaimed);
         p.live += n;
         n
     }
@@ -762,11 +787,15 @@ impl Job {
     /// may have no workers left (they finished everything else); the supervisor starts new ones.
     fn abandon(&self, pid: &str) -> bool {
         let mut m = self.paths();
-        let benched = |p: &PathState| p.failed_at.is_some_and(|t| t.elapsed() < PATH_COOLDOWN);
-        if !m.iter().any(|(id, p)| id != pid && !benched(p)) {
+        if !m.iter().any(|(id, p)| id != pid && !p.benched()) {
             return false;
         }
-        m.get_mut(pid).expect("registered path").failed_at = Some(Instant::now());
+        let p = m.get_mut(pid).expect("registered path");
+        if !p.benched() {
+            // Several workers of one path give up together; that is one strike, not several.
+            p.strikes += 1;
+        }
+        p.failed_at = Some(Instant::now());
         true
     }
 
@@ -964,6 +993,7 @@ async fn write(file: &mut tokio::fs::File, buf: &mut Vec<u8>, job: &Job, seg: &S
     seg.done.fetch_add(buf.len() as u64, Relaxed);
     if let Some(p) = job.paths().get_mut(pid) {
         p.bytes += buf.len() as u64;
+        p.strikes = 0;
     }
     buf.clear();
     Ok(())

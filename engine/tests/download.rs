@@ -25,6 +25,25 @@ struct Server {
     cut_left: AtomicUsize,
     inflight: AtomicUsize,
     by_peer: Mutex<HashMap<IpAddr, u64>>,
+    /// Per peer: connections open now, and the most at once.
+    conns: Mutex<HashMap<IpAddr, (usize, usize)>>,
+}
+
+/// Counts a connection as open for as long as it lives.
+struct Open(Arc<Server>, IpAddr);
+impl Open {
+    fn new(s: &Arc<Server>, peer: IpAddr) -> Self {
+        let mut m = s.conns.lock().unwrap();
+        let e = m.entry(peer).or_default();
+        e.0 += 1;
+        e.1 = e.1.max(e.0);
+        Open(s.clone(), peer)
+    }
+}
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.conns.lock().unwrap().get_mut(&self.1).unwrap().0 -= 1;
+    }
 }
 
 const PATH_B: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
@@ -73,6 +92,11 @@ async fn handle(mut c: TcpStream, peer: IpAddr, s: Arc<Server>) {
     let send = |status: &str, headers: String, body: Vec<u8>, cut: bool| {
         (format!("HTTP/1.1 {status}\r\nConnection: close\r\n{headers}\r\n"), body, cut)
     };
+    // `/deadb`: path B cannot reach this server at all (like a carrier that blocks it).
+    if path.starts_with("/deadb") && peer == PATH_B && !is_probe {
+        return;
+    }
+    let _open = Open::new(&s, peer);
     let killed = path.starts_with("/kill2") && peer == PATH_B;
     let sent = |s: &Server| *s.by_peer.lock().unwrap().get(&peer).unwrap_or(&0);
     if killed && sent(&s) > KILL_AFTER {
@@ -115,7 +139,8 @@ async fn handle(mut c: TcpStream, peer: IpAddr, s: Arc<Server>) {
             return;
         }
         if slow {
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            let pause = if path.starts_with("/deadb") { 60 } else { 15 };
+            tokio::time::sleep(Duration::from_millis(pause)).await;
         }
     }
     let _ = c.shutdown().await;
@@ -453,4 +478,18 @@ async fn adding_the_same_link_again_reuses_the_download() {
     assert_eq!(a, b);
     assert_eq!(e.store().list().unwrap().len(), 1);
     e.cancel(a).await.unwrap();
+}
+
+#[tokio::test]
+async fn unreachable_path_hands_its_connections_to_the_working_one() {
+    let (base, s) = serve().await;
+    let dir = tmp_dir("deadb");
+    let e = engine_with(&dir, two_paths());
+    let mut rx = e.subscribe();
+    let id = e.add(&format!("{base}/deadb.bin?slow"), &dir).await.unwrap();
+    let r = finished(&mut rx).await;
+    assert_eq!(r.0, store::COMPLETED, "{r:?}");
+    assert_eq!(saved(&e, id), data(0, SIZE));
+    let peak_a = s.conns.lock().unwrap().get(&IpAddr::V4(Ipv4Addr::LOCALHOST)).map_or(0, |c| c.1);
+    assert!(peak_a >= 4, "working path only ever had {peak_a} connections");
 }
