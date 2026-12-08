@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -77,14 +77,21 @@ const FAILED: u8 = 3;
 const STATE_NAMES: [&str; 4] = ["pending", "active", "done", "failed"];
 
 /// Bytes buffered per worker before a write. Progress only counts bytes already written.
-const WRITE_BUF: usize = 1 << 20;
+const WRITE_BUF: usize = 64 << 10;
+/// A steal splits at least this far past the owner's written position: more than its buffer,
+/// which never exceeds WRITE_BUF, can hold.
+const STEAL_MARGIN: u64 = 2 * WRITE_BUF as u64;
+/// Each half of a steal gets at least this much, or it is not worth a new request.
+const MIN_STEAL: u64 = 128 << 10;
+const NO_END: u64 = u64::MAX;
 
 struct Seg {
     id: i64,
     start: u64,
-    end: Option<u64>,
+    end: AtomicU64,
     done: AtomicU64,
     state: AtomicU8,
+    claimed: AtomicBool,
     iface: Mutex<Option<String>>,
 }
 
@@ -94,9 +101,8 @@ struct Job {
     size: Option<u64>,
     ranges: bool,
     validator: Option<String>,
-    segs: Vec<Seg>,
-    /// Which pieces a worker has taken (or finished).
-    claimed: Mutex<Vec<bool>>,
+    /// Pieces in file order, then pieces split off by steals. Only grows.
+    segs: Mutex<Vec<Arc<Seg>>>,
     /// Per network path: live workers, limits and byte counts.
     paths: Mutex<HashMap<String, PathState>>,
 }
@@ -349,14 +355,7 @@ impl Engine {
                 base += s.done;
                 continue;
             }
-            segs.push(Seg {
-                id: s.id,
-                start: s.start,
-                end: s.end,
-                done: AtomicU64::new(s.done),
-                state: AtomicU8::new(PENDING),
-                iface: Mutex::new(None),
-            });
+            segs.push(Seg::new(s.id, s.start, s.end, s.done, false));
         }
         let job = Arc::new(Job {
             url: d.url,
@@ -364,12 +363,11 @@ impl Engine {
             size: p.size,
             ranges: p.ranges,
             validator: Probe::validator(p.etag.as_deref(), p.last_modified.as_deref()),
-            claimed: Mutex::new(vec![false; segs.len()]),
             paths: Mutex::new(HashMap::new()),
-            segs,
+            segs: Mutex::new(segs),
         });
 
-        let mut saved: Vec<(u64, u8)> = job.segs.iter().map(|s| (s.done.load(Relaxed), PENDING)).collect();
+        let mut saved: HashMap<i64, (u64, u8)> = job.segs().iter().map(|s| (s.id, (s.done.load(Relaxed), PENDING))).collect();
         let mut ticker = JoinSet::new();
         {
             let (me, job) = (self.clone(), job.clone());
@@ -406,6 +404,9 @@ impl Engine {
         // that failed sit out a cooldown; workers that leave (rate limits, dead links) hand their
         // piece back, and someone on another path picks it up.
         let cfg = &self.0.cfg;
+        // Binding to an adapter only makes sense toward the internet: a NIC address cannot reach
+        // loopback, and LAN hosts are usually reachable through one adapter only.
+        let local_dest = cfg.paths.is_none() && Url::parse(&job.url).ok().is_some_and(|u| net::is_local(&u));
         let mut clients: HashMap<String, (Option<IpAddr>, Client)> = HashMap::new();
         let mut workers = JoinSet::new();
         let mut check = tokio::time::interval(PATH_CHECK);
@@ -413,13 +414,14 @@ impl Engine {
         let res: Result<()> = 'run: loop {
             tokio::select! {
                 _ = check.tick() => {
-                    if !job.claimed().contains(&false) {
+                    if job.unclaimed() == 0 {
                         if workers.is_empty() {
                             break 'run Ok(());
                         }
                         continue;
                     }
-                    let paths = match self.paths() {
+                    let paths = if local_dest { Ok(vec![(String::new(), "default route".into(), None)]) } else { self.paths() };
+                    let paths = match paths {
                         Ok(p) => p,
                         Err(e) if workers.is_empty() => break 'run Err(e),
                         Err(_) => continue,
@@ -445,7 +447,7 @@ impl Engine {
                             }
                         };
                         for _ in 0..n {
-                            workers.spawn(worker(job.clone(), client.clone(), pid.clone(), cfg.max_retries));
+                            workers.spawn(worker(self.clone(), job.clone(), client.clone(), pid.clone(), cfg.max_retries));
                         }
                     }
                     if workers.is_empty() {
@@ -469,20 +471,19 @@ impl Engine {
         // Wait for both to stop so the final checkpoint can't be overwritten by a stale one.
         workers.shutdown().await;
         ticker.shutdown().await;
-        saved.iter_mut().for_each(|s| s.1 = u8::MAX); // force a full final write
+        saved.clear(); // force a full final write
         self.checkpoint(&job, &mut saved)?;
         res?;
-        ensure!(job.segs.iter().all(|s| s.state.load(Relaxed) == DONE), "download ended with unfinished segments");
+        ensure!(job.segs().iter().all(|s| s.state.load(Relaxed) == DONE), "download ended with unfinished segments");
         Ok(())
     }
 
     /// Write segments whose progress or state changed since the last checkpoint.
-    fn checkpoint(&self, job: &Job, saved: &mut [(u64, u8)]) -> Result<()> {
+    fn checkpoint(&self, job: &Job, saved: &mut HashMap<i64, (u64, u8)>) -> Result<()> {
         let mut rows = Vec::new();
-        for (s, last) in job.segs.iter().zip(saved.iter_mut()) {
+        for s in job.segs().iter() {
             let now = (s.done.load(Relaxed), s.state.load(Relaxed));
-            if now != *last {
-                *last = now;
+            if saved.insert(s.id, now) != Some(now) {
                 let iface = s.iface.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 rows.push((s.id, now.0, STATE_NAMES[now.1 as usize], iface));
             }
@@ -509,33 +510,62 @@ impl Engine {
     }
 }
 
+impl Seg {
+    fn new(id: i64, start: u64, end: Option<u64>, done: u64, claimed: bool) -> Arc<Seg> {
+        Arc::new(Seg {
+            id,
+            start,
+            end: AtomicU64::new(end.unwrap_or(NO_END)),
+            done: AtomicU64::new(done),
+            state: AtomicU8::new(PENDING),
+            claimed: AtomicBool::new(claimed),
+            iface: Mutex::new(None),
+        })
+    }
+
+    /// Inclusive end; `None` when the size is unknown. Shrinks when another worker steals the tail.
+    fn end(&self) -> Option<u64> {
+        Some(self.end.load(Relaxed)).filter(|&e| e != NO_END)
+    }
+
+    /// Bytes still to fetch beyond `extra` already-buffered bytes (u64::MAX when unbounded).
+    fn left(&self, extra: u64) -> u64 {
+        self.end().map_or(u64::MAX, |e| (e + 1).saturating_sub(self.start + self.done.load(Relaxed) + extra))
+    }
+}
+
 impl Job {
+    fn segs(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Seg>>> {
+        self.segs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn seg(&self, i: usize) -> Arc<Seg> {
+        self.segs()[i].clone()
+    }
+
     fn done(&self) -> u64 {
-        self.segs.iter().map(|s| s.done.load(Relaxed)).sum()
+        self.segs().iter().map(|s| s.done.load(Relaxed)).sum()
     }
 
-    fn claimed(&self) -> std::sync::MutexGuard<'_, Vec<bool>> {
-        self.claimed.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Piece `b` starts right where piece `a` ends, so one stream can run through both.
-    fn adjacent(&self, a: usize, b: usize) -> bool {
-        self.segs[a].end.is_some_and(|e| e + 1 == self.segs[b].start)
+    fn unclaimed(&self) -> usize {
+        self.segs().iter().filter(|s| !s.claimed.load(Relaxed)).count()
     }
 
     /// Take the start of the largest unclaimed stretch, or its middle when another stream is
     /// already running into it, so connections split the remaining work evenly.
     fn claim_new(&self) -> Option<usize> {
-        let mut c = self.claimed();
+        let segs = self.segs();
+        let free = |i: usize| !segs[i].claimed.load(Relaxed);
+        let adjacent = |a: usize, b: usize| segs[a].end().is_some_and(|e| e + 1 == segs[b].start);
         let mut best: Option<(usize, usize)> = None;
         let mut i = 0;
-        while i < c.len() {
-            if c[i] {
+        while i < segs.len() {
+            if !free(i) {
                 i += 1;
                 continue;
             }
             let start = i;
-            while i + 1 < c.len() && !c[i + 1] && self.adjacent(i, i + 1) {
+            while i + 1 < segs.len() && free(i + 1) && adjacent(i, i + 1) {
                 i += 1;
             }
             let len = i - start + 1;
@@ -545,21 +575,48 @@ impl Job {
             i += 1;
         }
         let (start, len) = best?;
-        let fed = start > 0 && self.adjacent(start - 1, start) && self.segs[start - 1].state.load(Relaxed) == ACTIVE;
+        let fed = start > 0 && adjacent(start - 1, start) && segs[start - 1].state.load(Relaxed) == ACTIVE;
         let pick = if fed { start + len / 2 } else { start };
-        c[pick] = true;
+        segs[pick].claimed.store(true, Relaxed);
         Some(pick)
     }
 
     /// Continue the current stream into the next piece if nobody has it and it has no partial data.
     fn claim_next(&self, i: usize) -> Option<usize> {
+        let segs = self.segs();
         let n = i + 1;
-        let mut c = self.claimed();
-        let ok = n < c.len() && !c[n] && self.adjacent(i, n) && self.segs[n].done.load(Relaxed) == 0;
+        let ok = n < segs.len()
+            && !segs[n].claimed.load(Relaxed)
+            && segs[i].end().is_some_and(|e| e + 1 == segs[n].start)
+            && segs[n].done.load(Relaxed) == 0;
         ok.then(|| {
-            c[n] = true;
+            segs[n].claimed.store(true, Relaxed);
             n
         })
+    }
+
+    /// Nothing left to claim: split the active piece with the most bytes left and take its back
+    /// half. The owner stops at the new end; the split point stays STEAL_MARGIN past everything the
+    /// owner may hold in its buffer, so the two never write the same bytes.
+    fn steal(&self, store: &Store) -> Option<usize> {
+        if !self.ranges {
+            return None;
+        }
+        let mut segs = self.segs();
+        let (victim, split, end) = segs
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.state.load(Relaxed) == ACTIVE)
+            .filter_map(|(i, s)| {
+                let end = s.end()?;
+                let pos = s.start + s.done.load(Relaxed) + STEAL_MARGIN;
+                (end >= pos + 2 * MIN_STEAL).then(|| (i, pos + (end - pos) / 2, end))
+            })
+            .max_by_key(|&(_, split, end)| end - split)?;
+        let id = store.split_segment(segs[victim].id, split).ok()?;
+        segs[victim].end.store(split - 1, Relaxed);
+        segs.push(Seg::new(id, split, Some(end), 0, true));
+        Some(segs.len() - 1)
     }
 
     fn paths(&self) -> std::sync::MutexGuard<'_, HashMap<String, PathState>> {
@@ -568,7 +625,7 @@ impl Job {
 
     /// Register `pid` and reserve room for new workers on it (0 while cooling down).
     fn room(&self, pid: &str, name: &str, cap: usize) -> usize {
-        let unclaimed = self.claimed().iter().filter(|c| !**c).count();
+        let unclaimed = self.unclaimed();
         let mut m = self.paths();
         let p = m.entry(pid.to_owned()).or_insert_with(|| PathState { name: name.to_owned(), live: 0, cap, failed_at: None, bytes: 0 });
         if p.failed_at.is_some_and(|t| t.elapsed() < PATH_COOLDOWN) {
@@ -604,13 +661,15 @@ impl Job {
     }
 
     fn release(&self, i: usize) {
-        self.segs[i].state.store(PENDING, Relaxed);
-        self.claimed()[i] = false;
+        let s = self.seg(i);
+        s.state.store(PENDING, Relaxed);
+        s.claimed.store(false, Relaxed);
     }
 
     fn activate(&self, i: usize, pid: &str) {
-        self.segs[i].state.store(ACTIVE, Relaxed);
-        *self.segs[i].iface.lock().unwrap_or_else(|e| e.into_inner()) = (!pid.is_empty()).then(|| pid.to_owned());
+        let s = self.seg(i);
+        s.state.store(ACTIVE, Relaxed);
+        *s.iface.lock().unwrap_or_else(|e| e.into_inner()) = (!pid.is_empty()).then(|| pid.to_owned());
     }
 }
 
@@ -645,17 +704,17 @@ fn net_err(e: reqwest::Error) -> SegErr {
     if e.is_builder() || e.is_redirect() { SegErr::Fatal(e.into()) } else { SegErr::Retry(None, e.into()) }
 }
 
-/// Claim pieces and stream them until nothing is left to claim.
-async fn worker(job: Arc<Job>, client: Client, pid: String, max_retries: u32) -> Result<()> {
-    let res = work(&job, &client, &pid, max_retries).await;
+/// Claim (or steal) pieces and stream them until nothing is left.
+async fn worker(me: Engine, job: Arc<Job>, client: Client, pid: String, max_retries: u32) -> Result<()> {
+    let res = work(&me.0.store, &job, &client, &pid, max_retries).await;
     if let Some(p) = job.paths().get_mut(&pid) {
         p.live -= 1;
     }
     res
 }
 
-async fn work(job: &Job, client: &Client, pid: &str, max_retries: u32) -> Result<()> {
-    while let Some(mut cur) = job.claim_new() {
+async fn work(store: &Store, job: &Job, client: &Client, pid: &str, max_retries: u32) -> Result<()> {
+    while let Some(mut cur) = job.claim_new().or_else(|| job.steal(store)) {
         job.activate(cur, pid);
         let mut failures = 0;
         loop {
@@ -663,7 +722,7 @@ async fn work(job: &Job, client: &Client, pid: &str, max_retries: u32) -> Result
             match fetch(job, client, &mut cur, pid).await {
                 Ok(()) => break,
                 Err(SegErr::Fatal(e)) => {
-                    job.segs[cur].state.store(FAILED, Relaxed);
+                    job.seg(cur).state.store(FAILED, Relaxed);
                     return Err(e);
                 }
                 Err(SegErr::Throttled(..)) if job.shed(pid) => {
@@ -677,7 +736,7 @@ async fn work(job: &Job, client: &Client, pid: &str, max_retries: u32) -> Result
                         return Ok(());
                     }
                     if failures > max_retries {
-                        job.segs[cur].state.store(FAILED, Relaxed);
+                        job.seg(cur).state.store(FAILED, Relaxed);
                         return Err(e.context(format!("gave up after {max_retries} retries")));
                     }
                     tokio::time::sleep(after.unwrap_or_else(|| backoff(failures))).await;
@@ -697,9 +756,13 @@ fn backoff(attempt: u32) -> Duration {
 /// unclaimed. Long-lived streams matter: TCP needs seconds to reach full speed on far-away servers.
 /// Returns Ok once `*cur` is done and the next piece belongs to someone else (or the file ended).
 async fn fetch(job: &Job, client: &Client, cur: &mut usize, pid: &str) -> Result<(), SegErr> {
-    let seg = &job.segs[*cur];
+    let mut seg = job.seg(*cur);
     if !job.ranges {
         seg.done.store(0, Relaxed); // no ranges: every attempt restarts from byte 0
+    }
+    if seg.left(0) == 0 {
+        seg.state.store(DONE, Relaxed); // its tail was stolen before we got going
+        return Ok(());
     }
     let from = seg.start + seg.done.load(Relaxed);
     let mut req = client.get(&job.url);
@@ -745,19 +808,19 @@ async fn fetch(job: &Job, client: &Client, cur: &mut usize, pid: &str) -> Result
             Ok(Some(c)) => c,
             Ok(None) => break,
             Err(e) => {
-                write(&mut file, &mut buf, job, *cur, pid).await?; // keep what arrived
+                write(&mut file, &mut buf, job, &seg, pid).await?; // keep what arrived
                 return Err(net_err(e));
             }
         };
         let mut data = &chunk[..];
         while !data.is_empty() {
-            let seg = &job.segs[*cur];
-            let left = seg.end.map_or(u64::MAX, |e| e + 1 - seg.start - seg.done.load(Relaxed) - buf.len() as u64);
-            let take = (data.len() as u64).min(left) as usize;
+            let left = seg.left(buf.len() as u64);
+            let room = (WRITE_BUF - buf.len()) as u64; // the buffer never exceeds WRITE_BUF
+            let take = (data.len() as u64).min(left).min(room) as usize;
             buf.extend_from_slice(&data[..take]);
             data = &data[take..];
             if buf.len() >= WRITE_BUF || take as u64 == left {
-                write(&mut file, &mut buf, job, *cur, pid).await?;
+                write(&mut file, &mut buf, job, &seg, pid).await?;
             }
             if take as u64 == left {
                 seg.state.store(DONE, Relaxed);
@@ -765,15 +828,15 @@ async fn fetch(job: &Job, client: &Client, cur: &mut usize, pid: &str) -> Result
                     Some(next) => {
                         *cur = next;
                         job.activate(next, pid);
+                        seg = job.seg(next);
                     }
                     None => return Ok(()), // dropping the response closes this stream
                 }
             }
         }
     }
-    write(&mut file, &mut buf, job, *cur, pid).await?;
-    let seg = &job.segs[*cur];
-    match seg.end {
+    write(&mut file, &mut buf, job, &seg, pid).await?;
+    match seg.end() {
         None => {
             seg.state.store(DONE, Relaxed); // unknown size: end of stream is end of file
             Ok(())
@@ -782,13 +845,13 @@ async fn fetch(job: &Job, client: &Client, cur: &mut usize, pid: &str) -> Result
     }
 }
 
-async fn write(file: &mut tokio::fs::File, buf: &mut Vec<u8>, job: &Job, i: usize, pid: &str) -> Result<(), SegErr> {
+async fn write(file: &mut tokio::fs::File, buf: &mut Vec<u8>, job: &Job, seg: &Seg, pid: &str) -> Result<(), SegErr> {
     if buf.is_empty() {
         return Ok(());
     }
     file.write_all(buf).await.map_err(fatal)?;
     file.flush().await.map_err(fatal)?;
-    job.segs[i].done.fetch_add(buf.len() as u64, Relaxed);
+    seg.done.fetch_add(buf.len() as u64, Relaxed);
     if let Some(p) = job.paths().get_mut(pid) {
         p.bytes += buf.len() as u64;
     }

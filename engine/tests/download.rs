@@ -67,7 +67,8 @@ async fn handle(mut c: TcpStream, peer: IpAddr, s: Arc<Server>) {
     static BIG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let size = if path.starts_with("/empty") { 0 } else if path.starts_with("/big") { BIG_SIZE } else { SIZE };
     let body = if size == BIG_SIZE { BIG.get_or_init(|| data(0, BIG_SIZE)).clone() } else { data(v, size) };
-    let slow = path.contains("slow");
+    // `slowb`: only path B is slow, so path A has to steal its work.
+    let slow = if path.contains("slowb") { peer == PATH_B } else { path.contains("slow") };
 
     let send = |status: &str, headers: String, body: Vec<u8>, cut: bool| {
         (format!("HTTP/1.1 {status}\r\nConnection: close\r\n{headers}\r\n"), body, cut)
@@ -135,7 +136,14 @@ fn engine(dir: &PathBuf) -> Engine {
 }
 
 fn engine_with(dir: &PathBuf, paths: Option<Vec<(String, IpAddr)>>) -> Engine {
-    let cfg = Config { workers: 4, segment_size: 256 * 1024, min_split: 64 * 1024, tick: Duration::from_millis(50), paths, ..Config::default() };
+    engine_cfg(dir, Config { paths, ..test_cfg() })
+}
+
+fn test_cfg() -> Config {
+    Config { workers: 4, segment_size: 256 * 1024, min_split: 64 * 1024, tick: Duration::from_millis(50), ..Config::default() }
+}
+
+fn engine_cfg(dir: &PathBuf, cfg: Config) -> Engine {
     Engine::new(&dir.join("db.sqlite"), cfg).unwrap()
 }
 
@@ -380,4 +388,30 @@ async fn fails_over_when_a_path_dies() {
     assert_eq!(saved(&e, id), data(0, SIZE));
     let b = s.by_peer.lock().unwrap().get(&PATH_B).copied().unwrap_or(0);
     assert!(b > 0 && b < SIZE / 2, "path B carried {b} bytes");
+}
+
+#[tokio::test]
+async fn fast_path_steals_from_slow_path() {
+    let (base, s) = serve().await;
+    let dir = tmp_dir("steal");
+    // Two big pieces, one per path: without stealing, slow B would download half the file.
+    let e = engine_cfg(&dir, Config { workers: 2, segment_size: 2 * 1024 * 1024, paths: two_paths(), ..test_cfg() });
+    let mut rx = e.subscribe();
+    let id = e.add(&format!("{base}/file.bin?slowb"), &dir).await.unwrap();
+    let r = finished(&mut rx).await;
+    assert_eq!(r.0, store::COMPLETED, "{r:?}");
+    assert_eq!(saved(&e, id), data(0, SIZE));
+    let segs = e.store().segments(id).unwrap();
+    assert!(segs.len() > 2, "no steal happened: {} pieces", segs.len());
+    // pieces still tile the file exactly
+    let mut tiles: Vec<(u64, u64)> = segs.iter().map(|g| (g.start, g.end.unwrap())).collect();
+    tiles.sort();
+    assert_eq!(tiles[0].0, 0);
+    assert_eq!(tiles.last().unwrap().1, SIZE - 1);
+    assert!(tiles.windows(2).all(|w| w[1].0 == w[0].1 + 1), "{tiles:?}");
+    assert!(segs.iter().all(|g| g.done == g.end.unwrap() - g.start + 1));
+    // Bytes path B actually wrote; the server also pushed some it discarded after its piece shrank.
+    let b: u64 = segs.iter().filter(|g| g.interface.as_deref() == Some("B")).map(|g| g.done).sum();
+    assert!(b > 0 && b < SIZE / 3, "slow path B still wrote {b} of {SIZE} bytes");
+    assert!(s.by_peer.lock().unwrap().contains_key(&PATH_B));
 }

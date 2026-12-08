@@ -204,6 +204,18 @@ impl Store {
         Ok(())
     }
 
+    /// Cut segment `id` short at byte `at` and add a new segment for `at..=old end`.
+    pub fn split_segment(&self, id: i64, at: u64) -> Result<i64> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let (download, end): (i64, i64) = tx.query_row("SELECT download_id, end_byte FROM segments WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        tx.execute("UPDATE segments SET end_byte = ?2 WHERE id = ?1", params![id, at as i64 - 1])?;
+        tx.execute("INSERT INTO segments(download_id, start_byte, end_byte, status) VALUES (?1, ?2, ?3, 'active')", params![download, at as i64, end])?;
+        let new = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(new)
+    }
+
     pub fn complete(&self, id: i64, final_path: &str) -> Result<()> {
         self.c().execute(
             "UPDATE downloads SET status = ?2, error = NULL, final_path = ?3,

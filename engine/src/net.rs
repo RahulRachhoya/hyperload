@@ -38,6 +38,21 @@ pub fn check_url(url: &Url) -> Result<()> {
     Ok(())
 }
 
+/// Loopback, private-range or link-local destinations (by IP literal or `localhost`).
+// ponytail: LAN hostnames (nas.local) resolving to private IPs are not detected; failover covers them.
+pub fn is_local(url: &Url) -> bool {
+    let Some(host) = url.host_str() else { return false };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        Ok(IpAddr::V6(v6)) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+        Err(_) => false,
+    }
+}
+
 /// URL with the query string and credentials removed, safe for logs and UI.
 pub fn redact(url: &str) -> String {
     match Url::parse(url) {
@@ -93,6 +108,9 @@ pub fn client(local: Option<IpAddr>) -> Result<Client> {
         }
     });
     let mut b = Client::builder()
+        // HTTP/2 would multiplex every worker onto one TCP connection; parallel downloading
+        // needs one TCP connection per worker.
+        .http1_only()
         .dns_resolver(SafeResolver { family: local.map(|ip| ip.is_ipv4()) })
         .redirect(policy)
         .connect_timeout(Duration::from_secs(15))
@@ -120,6 +138,9 @@ mod tests {
         assert!(!ok("http://[fd00:ec2::254]/"));
         assert!(!ok("ftp://example.com/a"));
         assert!(!ok("file:///C:/Windows/win.ini"));
+        let local = |s: &str| is_local(&Url::parse(s).unwrap());
+        assert!(local("http://127.0.0.1:9/x") && local("http://localhost/x") && local("http://192.168.1.5/a"));
+        assert!(local("http://[::1]/x") && !local("https://example.com/a") && !local("http://8.8.8.8/"));
         assert_eq!(redact("https://u:p@h.com/f.zip?sig=secret"), "https://h.com/f.zip?redacted");
     }
 }
