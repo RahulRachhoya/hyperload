@@ -43,21 +43,28 @@ export function SpeedPanel(props: { total: number; history: number[]; links: Pat
   );
 }
 
-/** One bar per piece, placed by byte offset, filled by progress, coloured by the link that fetched it. */
+const MAX_BARS = 240;
+
+/** Pieces placed by byte offset, filled by progress, coloured by the link that fetched them.
+ *  Huge files have tens of thousands of pieces, so neighbours merge into at most MAX_BARS bars. */
 function SegmentMap({ segments, size }: { segments: Segment[]; size: number }) {
+  const bars: { start: number; len: number; done: number; link: string }[] = [];
+  const per = Math.ceil(segments.length / MAX_BARS);
+  for (let i = 0; i < segments.length; i += per) {
+    const group = segments.slice(i, i + per);
+    const start = group[0].start;
+    const last = group[group.length - 1];
+    const end = last.end ?? size - 1;
+    const busiest = group.reduce((m, s) => (s.done > m.done ? s : m), group[0]);
+    bars.push({ start, len: end - start + 1, done: group.reduce((n, s) => n + s.done, 0), link: busiest.interface ?? "" });
+  }
   return (
     <div className="segmap" aria-label="Download pieces">
-      {segments.map((s) => {
-        const len = (s.end ?? size - 1) - s.start + 1;
-        return (
-          <div key={s.id} className="seg" style={{ left: `${(s.start / size) * 100}%`, width: `${(len / size) * 100}%` }}>
-            <div
-              className="seg-fill"
-              style={{ width: `${Math.min(100, (s.done / len) * 100)}%`, background: linkColor(s.interface ?? "") }}
-            />
-          </div>
-        );
-      })}
+      {bars.map((b) => (
+        <div key={b.start} className="seg" style={{ left: `${(b.start / size) * 100}%`, width: `${(b.len / size) * 100}%` }}>
+          <div className="seg-fill" style={{ width: `${Math.min(100, (b.done / b.len) * 100)}%`, background: linkColor(b.link) }} />
+        </div>
+      ))}
     </div>
   );
 }

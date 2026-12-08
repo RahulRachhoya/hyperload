@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "HyperLoad",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Hand browser downloads to HyperLoad, the multi-connection download manager.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA01qCV//IGRlXjm1JJNH7SSiXdHGo1bEYEmDfFhnH+pzYC/vMqKXujlgEd8yx5vjaXaf49IGYrsH40pKd4XypPGj30sKuOKHikbw4nPJthPJg7xcn5Cwmx+JKN9k0BrsUC9BgKcBSWdY7bPq3ZVi67tq39CJwpLk9EVBbuDpduoOWl29i3Pd/89zNrPdZGqluH7tUF59TjDFbCEyxL6DTrqYmE8vzgyaNoJ3JSJJmx4bj3o1K175dAlnJ4WBSEpNAqqMP6QmSfDlYUKLJTu57cW3iC83lTtdKIiZqzBWbaSFdBq9Y3uEwLsjjyWgZ5LblaJuV6cWt3EjkFVFP4OsCNwIDAQAB",
   "permissions": ["downloads", "nativeMessaging", "contextMenus", "cookies", "storage"],

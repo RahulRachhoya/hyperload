@@ -441,3 +441,16 @@ async fn queues_beyond_the_active_limit() {
     assert_eq!(saved(&e, a), data(0, SIZE));
     assert_eq!(saved(&e, b), data(0, SIZE));
 }
+
+#[tokio::test]
+async fn adding_the_same_link_again_reuses_the_download() {
+    let (base, _s) = serve().await;
+    let dir = tmp_dir("dup");
+    let e = engine(&dir);
+    let url = format!("{base}/file.bin?slow");
+    let a = e.add(&url, &dir).await.unwrap();
+    let b = e.add(&url, &dir).await.unwrap();
+    assert_eq!(a, b);
+    assert_eq!(e.store().list().unwrap().len(), 1);
+    e.cancel(a).await.unwrap();
+}

@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "hyperload-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hyperload-engine",
  "serde",
@@ -1666,6 +1666,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

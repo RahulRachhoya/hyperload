@@ -1,5 +1,6 @@
 //! Job lifecycle: probe, plan, parallel segment workers, checkpointing, finalization.
 
+use crate::disk;
 use crate::iface::{self, NetIf};
 use crate::net;
 use crate::probe::{self, Probe};
@@ -266,6 +267,17 @@ impl Engine {
         for (k, v) in &opts.headers {
             headers.insert(HeaderName::try_from(k.as_str())?, HeaderValue::try_from(v.as_str())?);
         }
+        // Clicking the same link again resumes the existing download (with fresh cookies).
+        let existing = self.0.store.list()?.into_iter().find(|d| {
+            d.url == url && [store::QUEUED, store::DOWNLOADING, store::PAUSED, store::FAILED].contains(&d.status.as_str())
+        });
+        if let Some(d) = existing {
+            self.0.headers.lock().unwrap_or_else(|e| e.into_inner()).insert(d.id, headers);
+            if !self.is_running(d.id) {
+                self.start(d.id)?;
+            }
+            return Ok(d.id);
+        }
         let mut p = probe::probe(&self.0.client, url, &headers).await?;
         if let Some(name) = opts.filename.as_deref().filter(|n| !n.trim().is_empty()) {
             p.filename = probe::sanitize(name);
@@ -413,9 +425,25 @@ impl Engine {
             store.replan(id, p.size, p.etag.as_deref(), p.last_modified.as_deref(), p.ranges, &self.plan(p.size, p.ranges))?;
         }
 
+        if let Some(n) = p.size {
+            let have = if restart { 0 } else { store.segments(id)?.iter().map(|s| s.done).sum() };
+            let dir = Path::new(&d.dest_dir);
+            if let Some(free) = disk::free_space(dir) {
+                ensure!(
+                    free >= n - have.min(n),
+                    "not enough disk space in {}: needs {} more, {} free",
+                    dir.display(),
+                    disk::gib(n - have.min(n)),
+                    disk::gib(free)
+                );
+            }
+        }
+        let new = restart || !tmp.exists();
         let file = std::fs::OpenOptions::new().create(true).write(true).truncate(restart).open(&tmp)?;
-        // ponytail: plain set_len preallocation; NTFS zero-fills up to each write offset, which stays
-        // cheap because segments are handed out in file order. Mark the file sparse if that shows up.
+        if new {
+            // Without this NTFS reserves the whole size and zero-fills up to every far write.
+            disk::set_sparse(&file)?;
+        }
         if let Some(n) = p.size
             && file.metadata()?.len() != n
         {
