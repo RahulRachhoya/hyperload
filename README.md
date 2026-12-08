@@ -7,12 +7,15 @@ can combine your network links (Wi-Fi, Ethernet, phone tethering) to add their s
 
 1. **App:** download `HyperLoad_x.y.z_x64-setup.exe` from the
    [latest release](https://github.com/RahulRachhoya/hyperload/releases/latest) and run it.
-   No admin rights needed. Start HyperLoad once; it connects itself to your browsers.
-2. **Browser extension:** install it from your browser's store (Chrome Web Store, Edge Add-ons,
-   Firefox Add-ons; Brave, Opera and Vivaldi use the Chrome Web Store). Until the store
-   listings are live, download `hyperload-extension.zip` from the release, unzip it and load it:
-   - Chrome, Edge, Brave, Opera, Vivaldi: extensions page → Developer mode → **Load unpacked**.
-   - Firefox: `about:debugging` → This Firefox → **Load Temporary Add-on** → `manifest.json`.
+   No admin rights needed. The installer connects HyperLoad to every supported browser.
+2. **Browser extension:** when HyperLoad opens it lists your browsers with a **Set up** button
+   each. The extension ships inside the app, so there is nothing else to download:
+   - Chrome, Edge, Brave, Opera, Vivaldi: Set up opens the extensions page and the extension
+     folder; turn on Developer mode and drag the folder onto the page.
+   - Firefox: Set up opens `about:debugging`; click **Load Temporary Add-on** and pick `manifest.json`.
+
+   Once the store listings are live (see [STORE.md](STORE.md)), Set up opens the store page
+   instead, and Chrome, Edge and Brave offer the extension by themselves after install.
 
 Then click download links as usual. Files over 1 MB go to HyperLoad; if the app is not running
 the browser downloads them itself.

@@ -16,11 +16,11 @@ Opera, Brave and Vivaldi install from the Chrome Web Store.
 The Chrome Web Store and Edge Add-ons give the extension its own ID. The app only answers
 extensions it knows, so:
 
-1. Copy each store's extension ID into `CHROME_EXTENSION_IDS` in
-   `app/src-tauri/src/browser.rs`.
-2. Put each listing's URL into `STORES` in `app/src/links.ts` (this shows the install buttons
-   in the app).
-3. Tag a new release. The app re-registers itself with the browsers when it starts.
+1. In `app/src-tauri/src/browser.rs` set `CHROME_WEB_STORE_ID`, `EDGE_ADDONS_ID` and
+   `FIREFOX_STORE_URL`.
+2. Tag a new release. From then on the installer offers the store extension to Chrome, Edge
+   and Brave (each asks the user to enable it on its next start), and the app's **Set up**
+   buttons open the store pages instead of the manual steps.
 
 Firefox needs nothing extra: its ID `hyperload@hyperload.app` is fixed in the manifest.
 
