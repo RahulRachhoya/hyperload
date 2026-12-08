@@ -1,4 +1,4 @@
 ﻿[workspace]
-members = ["engine"]
+members = ["engine", "app/src-tauri"]
 resolver = "3"
 

@@ -3,12 +3,12 @@ use hyperload_engine::{Config, Engine, Event, net, store};
 use std::path::PathBuf;
 
 const USAGE: &str = "usage:
-  hyperload get <url> [-o <dir>] [-c <connections>]
-  hyperload resume <id>
-  hyperload cancel <id>
-  hyperload list
-  hyperload interfaces [--test <url>]   list adapters; --test measures each one alone
-  hyperload enable|disable <name>       use an adapter for downloads or not
+  hyperload-cli get <url> [-o <dir>] [-c <connections>]
+  hyperload-cli resume <id>
+  hyperload-cli cancel <id>
+  hyperload-cli list
+  hyperload-cli interfaces [--test <url>]   list adapters; --test measures each one alone
+  hyperload-cli enable|disable <name>       use an adapter for downloads or not
 
 Ctrl+C pauses a running download. Database: %LOCALAPPDATA%\\HyperLoad\\hyperload.db (override with HYPERLOAD_DB).";
 

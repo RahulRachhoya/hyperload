@@ -9,9 +9,10 @@ netdev = "0.48.1"
 percent-encoding = "2.3.2"
 reqwest = "0.13.5"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "time", "sync", "signal"] }
 
 [[bin]]
-name = "hyperload"
+name = "hyperload-cli"
 path = "src/main.rs"
 

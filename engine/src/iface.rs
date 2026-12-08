@@ -3,7 +3,7 @@
 use netdev::interface::types::InterfaceType;
 use std::net::IpAddr;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct NetIf {
     /// OS adapter name (a GUID on Windows): survives reconnects and address changes.
     pub id: String,

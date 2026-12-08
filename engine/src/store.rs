@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Serialize;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -12,7 +13,7 @@ pub const COMPLETED: &str = "completed";
 pub const FAILED: &str = "failed";
 pub const CANCELLED: &str = "cancelled";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Download {
     pub id: i64,
     pub url: String,
@@ -28,7 +29,7 @@ pub struct Download {
     pub downloaded: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Segment {
     pub id: i64,
     pub start: u64,
@@ -73,6 +74,11 @@ CREATE INDEX segments_download ON segments(download_id);
 CREATE TABLE interfaces(
   id TEXT PRIMARY KEY,
   enabled INTEGER NOT NULL
+);
+"#, r#"
+CREATE TABLE settings(
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
 );
 "#];
 
@@ -241,6 +247,18 @@ impl Store {
         self.c().execute(
             "INSERT INTO interfaces(id, enabled) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET enabled = ?2",
             params![id, enabled],
+        )?;
+        Ok(())
+    }
+
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.c().query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.c().execute(
+            "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+            params![key, value],
         )?;
         Ok(())
     }

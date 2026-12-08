@@ -23,11 +23,11 @@ impl Probe {
 
 /// Probe with a one-byte range request. A `206` with a matching `Content-Range` is the only
 /// thing trusted as range support; `Accept-Ranges` alone is not.
-pub async fn probe(client: &Client, url: &str) -> Result<Probe> {
-    let mut resp = client.get(url).header(RANGE, "bytes=0-0").send().await?;
+pub async fn probe(client: &Client, url: &str, headers: &reqwest::header::HeaderMap) -> Result<Probe> {
+    let mut resp = client.get(url).headers(headers.clone()).header(RANGE, "bytes=0-0").send().await?;
     if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
         // Empty resources reject every range; ask for the whole (empty) thing.
-        resp = client.get(url).send().await?;
+        resp = client.get(url).headers(headers.clone()).send().await?;
     }
     let (size, ranges) = match resp.status() {
         StatusCode::PARTIAL_CONTENT => match header(&resp, CONTENT_RANGE).as_deref().and_then(parse_content_range) {

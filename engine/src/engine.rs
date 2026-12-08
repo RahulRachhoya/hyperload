@@ -5,13 +5,14 @@ use crate::net;
 use crate::probe::{self, Probe};
 use crate::store::{self, Download, Store};
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use reqwest::header::{CONTENT_RANGE, IF_RANGE, RANGE, RETRY_AFTER};
+use reqwest::header::{CONTENT_RANGE, HeaderMap, HeaderName, HeaderValue, IF_RANGE, RANGE, RETRY_AFTER};
+use serde::Serialize;
 use reqwest::{Client, StatusCode, Url};
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -49,14 +50,15 @@ impl Default for Config {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     Progress { id: i64, downloaded: u64, total: Option<u64>, speed_bps: u64, active: usize, paths: Vec<PathStat> },
     State { id: i64, status: String, error: Option<String> },
 }
 
 /// Per network path numbers for one download. `id` is empty for the OS default route.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PathStat {
     pub id: String,
     pub name: String,
@@ -101,6 +103,8 @@ struct Job {
     size: Option<u64>,
     ranges: bool,
     validator: Option<String>,
+    /// Cookie/Referer/User-Agent handed over by the browser; memory only, never stored.
+    headers: HeaderMap,
     /// Pieces in file order, then pieces split off by steals. Only grows.
     segs: Mutex<Vec<Arc<Seg>>>,
     /// Per network path: live workers, limits and byte counts.
@@ -125,6 +129,19 @@ struct Inner {
     cfg: Config,
     events: broadcast::Sender<Event>,
     running: Mutex<HashMap<i64, JoinHandle<()>>>,
+    headers: Mutex<HashMap<i64, HeaderMap>>,
+    /// Live-adjustable limits (settings): connections per download, downloads at once.
+    workers: AtomicUsize,
+    max_active: AtomicUsize,
+}
+
+/// Extra details for `Engine::add_with`, typically from a browser.
+#[derive(Debug, Clone, Default)]
+pub struct AddOptions {
+    /// Name the browser chose (from Content-Disposition, etc.); sanitized before use.
+    pub filename: Option<String>,
+    /// Request headers such as Cookie, Referer and User-Agent. Kept in memory only.
+    pub headers: Vec<(String, String)>,
 }
 
 impl Engine {
@@ -134,9 +151,12 @@ impl Engine {
         Ok(Engine(Arc::new(Inner {
             store,
             client: net::client(None)?,
+            workers: AtomicUsize::new(cfg.workers),
+            max_active: AtomicUsize::new(5),
             cfg,
             events: broadcast::channel(1024).0,
             running: Mutex::new(HashMap::new()),
+            headers: Mutex::new(HashMap::new()),
         })))
     }
 
@@ -146,6 +166,30 @@ impl Engine {
 
     pub fn store(&self) -> &Store {
         &self.0.store
+    }
+
+    /// Connections per download and downloads at once; applies to downloads started afterwards.
+    pub fn set_limits(&self, workers: usize, max_active: usize) {
+        self.0.workers.store(workers.clamp(1, 32), Relaxed);
+        self.0.max_active.store(max_active.clamp(1, 20), Relaxed);
+        self.pump();
+    }
+
+    pub fn limits(&self) -> (usize, usize) {
+        (self.0.workers.load(Relaxed), self.0.max_active.load(Relaxed))
+    }
+
+    /// Start queued downloads while there are free slots, oldest first.
+    fn pump(&self) {
+        let free = self.0.max_active.load(Relaxed).saturating_sub(self.running().len());
+        if free == 0 {
+            return;
+        }
+        let Ok(all) = self.0.store.list() else { return };
+        let queued = all.iter().rev().filter(|d| d.status == store::QUEUED && !self.is_running(d.id));
+        for d in queued.take(free) {
+            let _ = self.start(d.id);
+        }
     }
 
     /// Adapters with the user's on/off choices applied.
@@ -211,10 +255,21 @@ impl Engine {
         Ok(())
     }
 
-    /// Inspect `url`, create the job, and start it.
+    /// Inspect `url`, create the job, and start it (or queue it when enough are running).
     pub async fn add(&self, url: &str, dest_dir: &Path) -> Result<i64> {
+        self.add_with(url, dest_dir, AddOptions::default()).await
+    }
+
+    pub async fn add_with(&self, url: &str, dest_dir: &Path, opts: AddOptions) -> Result<i64> {
         net::check_url(&Url::parse(url).context("invalid URL")?)?;
-        let p = probe::probe(&self.0.client, url).await?;
+        let mut headers = HeaderMap::new();
+        for (k, v) in &opts.headers {
+            headers.insert(HeaderName::try_from(k.as_str())?, HeaderValue::try_from(v.as_str())?);
+        }
+        let mut p = probe::probe(&self.0.client, url, &headers).await?;
+        if let Some(name) = opts.filename.as_deref().filter(|n| !n.trim().is_empty()) {
+            p.filename = probe::sanitize(name);
+        }
         std::fs::create_dir_all(dest_dir)?;
         let dest_dir = std::path::absolute(dest_dir)?;
         let d = Download {
@@ -232,6 +287,7 @@ impl Engine {
             downloaded: 0,
         };
         let id = self.0.store.insert(&d, &self.plan(p.size, p.ranges))?;
+        self.0.headers.lock().unwrap_or_else(|e| e.into_inner()).insert(id, headers);
         self.start(id)?;
         Ok(id)
     }
@@ -242,7 +298,7 @@ impl Engine {
             None => vec![(0, None)],
             Some(0) => vec![],
             Some(n) if !ranges || n < c.min_split => vec![(0, Some(n - 1))],
-            Some(n) => probe::plan(n, n.div_ceil(c.segment_size).max(c.workers as u64))
+            Some(n) => probe::plan(n, n.div_ceil(c.segment_size).max(self.0.workers.load(Relaxed) as u64))
                 .into_iter()
                 .map(|(a, b)| (a, Some(b)))
                 .collect(),
@@ -258,6 +314,12 @@ impl Engine {
         let d = self.0.store.get(id)?;
         if d.status == store::COMPLETED || d.status == store::CANCELLED {
             bail!("download {id} is {}", d.status);
+        }
+        if running.len() >= self.0.max_active.load(Relaxed) {
+            if d.status != store::QUEUED {
+                self.set_state(id, store::QUEUED, None)?;
+            }
+            return Ok(());
         }
         // Just added: the probe from `add` is seconds old, so skip a second round trip.
         let fresh = d.status == store::QUEUED;
@@ -284,6 +346,7 @@ impl Engine {
                         let _ = me.set_state(id, store::FAILED, Some(&format!("{e:#}")));
                     }
                 }
+                me.pump();
             }),
         );
         Ok(())
@@ -317,7 +380,20 @@ impl Engine {
         if let Some(h) = handle {
             h.abort();
             let _ = h.await;
+            self.pump();
         }
+    }
+
+    /// Forget a download. Partial data is always deleted; the finished file only if asked.
+    pub async fn remove(&self, id: i64, delete_file: bool) -> Result<()> {
+        self.stop(id).await;
+        let d = self.0.store.get(id)?;
+        let _ = std::fs::remove_file(temp_path(&d));
+        if delete_file && let Some(f) = &d.final_path {
+            let _ = std::fs::remove_file(f);
+        }
+        self.0.headers.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        self.0.store.delete(id)
     }
 
     async fn download(&self, id: i64, fresh: bool) -> Result<()> {
@@ -327,7 +403,7 @@ impl Engine {
             let (size, etag, last_modified) = (d.size, d.etag.clone(), d.last_modified.clone());
             Probe { size, ranges: d.ranges, etag, last_modified, filename: d.filename.clone() }
         } else {
-            probe::probe(&self.0.client, &d.url).await?
+            probe::probe(&self.0.client, &d.url, &self.headers(id)).await?
         };
         let tmp = temp_path(&d);
         let progressed = store.segments(id)?.iter().any(|s| s.done > 0);
@@ -363,6 +439,7 @@ impl Engine {
             size: p.size,
             ranges: p.ranges,
             validator: Probe::validator(p.etag.as_deref(), p.last_modified.as_deref()),
+            headers: self.headers(id),
             paths: Mutex::new(HashMap::new()),
             segs: Mutex::new(segs),
         });
@@ -426,7 +503,8 @@ impl Engine {
                         Err(e) if workers.is_empty() => break 'run Err(e),
                         Err(_) => continue,
                     };
-                    let per = if paths.len() <= 1 { cfg.workers } else { cfg.workers.div_ceil(paths.len()).max(2) };
+                    let workers_cfg = self.0.workers.load(Relaxed);
+                    let per = if paths.len() <= 1 { workers_cfg } else { workers_cfg.div_ceil(paths.len()).max(2) };
                     for (pid, name, ip) in paths {
                         let n = job.room(&pid, &name, per);
                         if n == 0 {
@@ -476,6 +554,10 @@ impl Engine {
         res?;
         ensure!(job.segs().iter().all(|s| s.state.load(Relaxed) == DONE), "download ended with unfinished segments");
         Ok(())
+    }
+
+    fn headers(&self, id: i64) -> HeaderMap {
+        self.0.headers.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned().unwrap_or_default()
     }
 
     /// Write segments whose progress or state changed since the last checkpoint.
@@ -765,7 +847,7 @@ async fn fetch(job: &Job, client: &Client, cur: &mut usize, pid: &str) -> Result
         return Ok(());
     }
     let from = seg.start + seg.done.load(Relaxed);
-    let mut req = client.get(&job.url);
+    let mut req = client.get(&job.url).headers(job.headers.clone());
     if job.ranges {
         req = req.header(RANGE, format!("bytes={from}-"));
         if let Some(v) = &job.validator {

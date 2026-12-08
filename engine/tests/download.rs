@@ -415,3 +415,29 @@ async fn fast_path_steals_from_slow_path() {
     assert!(b > 0 && b < SIZE / 3, "slow path B still wrote {b} of {SIZE} bytes");
     assert!(s.by_peer.lock().unwrap().contains_key(&PATH_B));
 }
+
+#[tokio::test]
+async fn queues_beyond_the_active_limit() {
+    let (base, _s) = serve().await;
+    let dir = tmp_dir("queue");
+    let e = engine(&dir);
+    e.set_limits(4, 1);
+    let mut rx = e.subscribe();
+    let a = e.add(&format!("{base}/file.bin?slow"), &dir).await.unwrap();
+    let b = e.add(&format!("{base}/norange.bin"), &dir).await.unwrap();
+    assert_eq!(e.store().get(b).unwrap().status, store::QUEUED);
+    let mut done = std::collections::HashSet::new();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while done.len() < 2 {
+            if let Ok(Event::State { id, status, .. }) = rx.recv().await
+                && status == store::COMPLETED
+            {
+                done.insert(id);
+            }
+        }
+    })
+    .await
+    .expect("queued download never ran");
+    assert_eq!(saved(&e, a), data(0, SIZE));
+    assert_eq!(saved(&e, b), data(0, SIZE));
+}
