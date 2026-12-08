@@ -1,0 +1,16 @@
+[package]
+name = "hyperload-engine"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+percent-encoding = "2.3.2"
+reqwest = "0.13.5"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "time", "sync", "signal"] }
+
+[[bin]]
+name = "hyperload"
+path = "src/main.rs"
+
