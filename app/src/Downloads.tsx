@@ -3,7 +3,7 @@ import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { api, type Download, type PathStat, type Segment } from "./api";
 import { Icon, IconButton, Sparkline, StatusPill } from "./ui";
-import { bytes, eta, fileKind, linkColor, shortUrl, speed } from "./util";
+import { bytes, eta, fileExt, linkColor, shortUrl, speed } from "./util";
 
 export interface Live {
   downloaded: number;
@@ -18,7 +18,7 @@ const isActive = (d: Download) => d.status === "downloading" || d.status === "qu
 
 export function SpeedPanel(props: { total: number; history: number[]; links: PathStat[]; counts: Record<string, number> }) {
   return (
-    <section className="speed-panel">
+    <section className="panel speed-panel">
       <div className="speed-now">
         <span className="label">Total speed</span>
         <span className="big">{speed(props.total)}</span>
@@ -33,9 +33,7 @@ export function SpeedPanel(props: { total: number; history: number[]; links: Pat
           ))}
         </div>
       </div>
-      <div className="speed-graph">
-        <Sparkline samples={props.history} />
-      </div>
+      <Sparkline samples={props.history} format={speed} />
       <div className="speed-stats">
         <div><b>{props.counts.downloading ?? 0}</b><span>Downloading</span></div>
         <div><b>{props.counts.queued ?? 0}</b><span>Queued</span></div>
@@ -54,7 +52,7 @@ function SegmentMap({ segments, size }: { segments: Segment[]; size: number }) {
         return (
           <div key={s.id} className="seg" style={{ left: `${(s.start / size) * 100}%`, width: `${(len / size) * 100}%` }}>
             <div
-              className={`seg-fill ${s.status === "active" ? "live" : ""}`}
+              className="seg-fill"
               style={{ width: `${Math.min(100, (s.done / len) * 100)}%`, background: linkColor(s.interface ?? "") }}
             />
           </div>
@@ -138,7 +136,7 @@ function Details({ d, live, onToast }: { d: Download; live?: Live; onToast: (m: 
 
 function DownloadCard({ d, live, onToast }: { d: Download; live?: Live; onToast: (m: string) => void }) {
   const [open, setOpen] = useState(false);
-  const { color, ext } = fileKind(d.filename);
+  const ext = fileExt(d.filename);
   const done = live?.downloaded ?? d.downloaded;
   const total = live?.total ?? d.size;
   const pct = total ? Math.min(100, (done / total) * 100) : d.status === "completed" ? 100 : 0;
@@ -163,7 +161,7 @@ function DownloadCard({ d, live, onToast }: { d: Download; live?: Live; onToast:
   return (
     <article className={`card ${open ? "open" : ""} status-${d.status}`} onClick={() => setOpen(!open)}>
       <div className="card-row">
-        <div className="file-badge" style={{ background: `linear-gradient(145deg, ${color}, ${color}aa)` }}>{ext.slice(0, 4)}</div>
+        <div className="file-badge">{ext.slice(0, 4)}</div>
         <div className="card-main">
           <div className="title-row">
             <span className="name" title={d.filename}>{d.filename}</span>
@@ -172,7 +170,7 @@ function DownloadCard({ d, live, onToast }: { d: Download; live?: Live; onToast:
           <div className={`meta ${d.status === "failed" ? "error-text" : ""}`}>{meta}</div>
           {d.status !== "completed" && (
             <div className="bar">
-              <div className={`bar-fill ${running ? "live" : ""} bar-${d.status}`} style={{ width: `${pct}%` }} />
+              <div className={`bar-fill bar-${d.status}`} style={{ width: `${pct}%` }} />
             </div>
           )}
         </div>

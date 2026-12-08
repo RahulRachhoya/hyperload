@@ -59,7 +59,13 @@ api.downloads.onCreated.addListener(async (item) => {
 });
 
 // Right-click "Download with HyperLoad" on links and media.
-api.runtime.onInstalled.addListener(() => {
+api.runtime.onInstalled.addListener(({ reason }) => {
+  // First install without the app: show where to get it.
+  if (reason === "install") {
+    api.runtime.sendNativeMessage(HOST, { type: "ping" }).catch(() =>
+      api.tabs.create({ url: "https://github.com/RahulRachhoya/hyperload/releases/latest" }),
+    );
+  }
   api.contextMenus.create({
     id: "hyperload",
     title: "Download with HyperLoad",

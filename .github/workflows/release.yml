@@ -1,0 +1,57 @@
+name: Release
+
+# Push a tag like v0.2.0 to build the Windows installer and publish a GitHub release.
+# Keep the version in app/src-tauri/tauri.conf.json and extension/manifest.json in step with the tag.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test engine
+        run: cargo test -p hyperload-engine
+
+      - name: Build app and installer
+        working-directory: app
+        run: |
+          npm ci
+          npx tauri build --bundles nsis
+
+      - name: Package extension
+        run: node scripts/package-extension.mjs
+
+      - name: Upload store packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: extension-store-packages
+          path: |
+            target/extension/hyperload-chrome-store.zip
+            target/extension/hyperload-firefox-store.zip
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "HyperLoad $GITHUB_REF_NAME" --generate-notes \
+            target/release/bundle/nsis/*-setup.exe \
+            target/extension/hyperload-extension.zip

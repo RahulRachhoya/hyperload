@@ -10,7 +10,7 @@ const USAGE: &str = "usage:
   hyperload-cli interfaces [--test <url>]   list adapters; --test measures each one alone
   hyperload-cli enable|disable <name>       use an adapter for downloads or not
 
-Ctrl+C pauses a running download. Database: %LOCALAPPDATA%\\HyperLoad\\hyperload.db (override with HYPERLOAD_DB).";
+Ctrl+C pauses a running download. Database: %LOCALAPPDATA%\\app.hyperload.desktop\\hyperload.db (override with HYPERLOAD_DB).";
 
 #[tokio::main]
 async fn main() {
@@ -154,7 +154,7 @@ fn db_path() -> PathBuf {
         return p.into();
     }
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| ".".into());
-    base.join("HyperLoad").join("hyperload.db")
+    base.join("app.hyperload.desktop").join("hyperload.db") // shared with the desktop app
 }
 
 fn human(n: u64) -> String {

@@ -5,7 +5,7 @@ import { AddDialog, DownloadsPage, SpeedPanel, type Live } from "./Downloads";
 import { NetworkPage } from "./Network";
 import { SettingsPage } from "./Settings";
 import { Icon } from "./ui";
-import { looksLikeUrl, speed } from "./util";
+import { applyTheme, looksLikeUrl, speed } from "./util";
 
 type Page = "downloads" | "network" | "settings";
 const HISTORY = 90; // seconds of speed graph
@@ -30,7 +30,10 @@ export default function App() {
 
   useEffect(() => {
     refresh();
-    api.settings().then(setSettings);
+    api.settings().then((s) => {
+      setSettings(s);
+      applyTheme(s.theme);
+    });
     const offEngine = listen<EngineEvent>("engine", ({ payload: e }) => {
       if (e.type === "progress") {
         setLive((l) => ({ ...l, [e.id]: { downloaded: e.downloaded, total: e.total, speed: e.speed_bps, paths: e.paths } }));
@@ -128,7 +131,16 @@ export default function App() {
           </>
         )}
         {page === "network" && <NetworkPage links={links} onToast={showToast} />}
-        {page === "settings" && settings && <SettingsPage settings={settings} onSaved={setSettings} onToast={showToast} />}
+        {page === "settings" && settings && (
+          <SettingsPage
+            settings={settings}
+            onSaved={(s) => {
+              setSettings(s);
+              applyTheme(s.theme);
+            }}
+            onToast={showToast}
+          />
+        )}
       </main>
 
       {adding !== null && settings && (

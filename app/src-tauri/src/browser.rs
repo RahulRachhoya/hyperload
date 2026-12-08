@@ -12,8 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const HOST_NAME: &str = "com.hyperload.host";
-/// Fixed by the public key in extension/manifest.json.
-pub const CHROME_EXTENSION_ID: &str = "lbbeafdcmjenimeobhbplpbkchopgmio";
+/// Extension IDs allowed to talk to the app. The first is fixed by the public key in
+/// extension/manifest.json (manual installs); the stores assign their own IDs on first upload.
+/// ponytail: add the Chrome Web Store and Edge Add-ons IDs here once the listings exist.
+pub const CHROME_EXTENSION_IDS: &[&str] = &[
+    "lbbeafdcmjenimeobhbplpbkchopgmio", // manual install / GitHub release zip
+];
 pub const FIREFOX_EXTENSION_ID: &str = "hyperload@hyperload.app";
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -31,7 +35,8 @@ const CHROMIUM_KEYS: &[(&str, &str)] = &[
 const FIREFOX_KEY: (&str, &str) = ("Firefox", r"Software\Mozilla\NativeMessagingHosts");
 
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("HyperLoad")
+    // Not "HyperLoad": the per-user installer puts the program files there.
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("app.hyperload.desktop")
 }
 
 /// Browsers launch hosts as `exe chrome-extension://<id>/ ...` or `exe <manifest> <extension id>`.
@@ -151,7 +156,7 @@ pub fn register() -> Result<(), String> {
         "type": "stdio",
     });
     let mut chrome = base.clone();
-    chrome["allowed_origins"] = json!([format!("chrome-extension://{CHROME_EXTENSION_ID}/")]);
+    chrome["allowed_origins"] = CHROME_EXTENSION_IDS.iter().map(|id| format!("chrome-extension://{id}/")).collect();
     let mut firefox = base;
     firefox["allowed_extensions"] = json!([FIREFOX_EXTENSION_ID]);
     let chrome_path = dir.join("host-chromium.json");

@@ -19,8 +19,10 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 struct Settings {
+    /// "system", "light" or "dark"; the window applies it.
+    theme: String,
     download_dir: String,
     workers: usize,
     max_active: usize,
@@ -32,6 +34,7 @@ impl Default for Settings {
     fn default() -> Self {
         let downloads = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads")).unwrap_or_else(|| ".".into());
         Settings {
+            theme: "system".into(),
             download_dir: downloads.to_string_lossy().into(),
             workers: 4,
             max_active: 5,
@@ -121,7 +124,6 @@ fn save_settings(engine: State<Engine>, settings: Settings) -> Res<Settings> {
 struct Integration {
     browsers: Vec<browser::BrowserStatus>,
     extension_dir: String,
-    chrome_extension_id: &'static str,
 }
 
 #[tauri::command]
@@ -133,7 +135,6 @@ fn browser_integration(app: AppHandle) -> Integration {
     Integration {
         browsers: browser::status(),
         extension_dir: dir.canonicalize().unwrap_or(dir).to_string_lossy().trim_start_matches(r"\\?\").into(),
-        chrome_extension_id: browser::CHROME_EXTENSION_ID,
     }
 }
 

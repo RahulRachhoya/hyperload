@@ -4,45 +4,40 @@
   <meta charset="utf-8">
   <title>HyperLoad</title>
   <style>
-    :root { color-scheme: dark; }
-    body {
-      width: 290px; margin: 0; padding: 16px;
-      font: 13px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-      background: #0f131b; color: #e6e9f0;
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff; --line: #e2e4e8; --text: #1b1d21; --muted: #5d6470;
+      --accent: #1b64be; --on-accent: #ffffff; --good: #0f7a28; --bad: #c0302f; --field: #f1f2f4;
     }
-    header { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
-    header img { width: 32px; height: 32px; }
-    header b { font-size: 15px; }
-    header small { display: block; color: #8b93a7; }
-    .row { display: flex; align-items: center; justify-content: space-between; padding: 10px 0; border-top: 1px solid #1f2633; }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #1e1e1e; --line: #2f2f2f; --text: #ececec; --muted: #9c9c9c;
+        --accent: #4c9bef; --on-accent: #0b1726; --good: #4cc463; --bad: #f07071; --field: #262626;
+      }
+    }
+    body { width: 300px; margin: 0; padding: 14px 16px; font: 13px/1.45 "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); }
+    header { display: flex; align-items: center; gap: 10px; padding-bottom: 12px; }
+    header img { width: 24px; height: 24px; }
+    header b { font-size: 14px; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
     .status { display: flex; align-items: center; gap: 8px; }
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: #6b7280; }
-    .dot.ok { background: #22c55e; box-shadow: 0 0 8px #22c55e88; }
-    .dot.bad { background: #ef4444; }
-    input[type=number] { width: 56px; background: #161c27; color: inherit; border: 1px solid #263042; border-radius: 6px; padding: 4px 6px; }
-    .switch { position: relative; width: 38px; height: 22px; }
-    .switch input { opacity: 0; width: 0; height: 0; }
-    .switch span { position: absolute; inset: 0; background: #2a3344; border-radius: 22px; transition: .2s; cursor: pointer; }
-    .switch span::before { content: ""; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px; background: #fff; border-radius: 50%; transition: .2s; }
-    .switch input:checked + span { background: linear-gradient(90deg, #3b82f6, #8b5cf6); }
-    .switch input:checked + span::before { transform: translateX(16px); }
-    button {
-      width: 100%; margin-top: 12px; padding: 9px; border: 0; border-radius: 8px; cursor: pointer;
-      background: linear-gradient(90deg, #3b82f6, #8b5cf6); color: #fff; font-weight: 600;
-    }
-    .hint { color: #8b93a7; font-size: 12px; margin-top: 10px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+    .dot.ok { background: var(--good); }
+    .dot.bad { background: var(--bad); }
+    input[type=number] { width: 56px; padding: 3px 6px; background: var(--field); border: 1px solid var(--line); border-radius: 6px; }
+    input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); }
+    button { width: 100%; margin-top: 6px; padding: 7px; border: 1px solid var(--accent); border-radius: 6px; background: var(--accent); color: var(--on-accent); font: inherit; font-weight: 600; cursor: pointer; }
+    .hint { margin: 10px 0 0; color: var(--muted); font-size: 12px; }
+    a { color: var(--accent); }
   </style>
 </head>
 <body>
-  <header>
-    <img src="icons/64.png" alt="">
-    <div><b>HyperLoad</b><small>Multi-connection downloads</small></div>
-  </header>
+  <header><img src="icons/64.png" alt=""><b>HyperLoad</b></header>
   <div class="row"><span class="status"><span id="dot" class="dot"></span><span id="state">Checking…</span></span></div>
-  <div class="row"><span>Catch browser downloads</span><label class="switch"><input id="enabled" type="checkbox"><span></span></label></div>
-  <div class="row"><span>Skip files smaller than</span><span><input id="min" type="number" min="0" step="1"> MB</span></div>
+  <label class="row"><span>Send browser downloads to HyperLoad</span><input id="enabled" type="checkbox"></label>
+  <div class="row"><label for="min">Skip files smaller than</label><span><input id="min" type="number" min="0" step="1"> MB</span></div>
   <button id="open">Open HyperLoad</button>
-  <p id="hint" class="hint">Tip: right-click any link → “Download with HyperLoad”.</p>
+  <p id="hint" class="hint">Tip: right-click a link and choose “Download with HyperLoad”.</p>
   <script src="popup.js"></script>
 </body>
 </html>

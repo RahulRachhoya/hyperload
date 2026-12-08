@@ -49,7 +49,10 @@ export type EngineEvent =
   | { type: "progress"; id: number; downloaded: number; total: number | null; speed_bps: number; active: number; paths: PathStat[] }
   | { type: "state"; id: number; status: Status; error: string | null };
 
+export type Theme = "system" | "light" | "dark";
+
 export interface Settings {
+  theme: Theme;
   downloadDir: string;
   workers: number;
   maxActive: number;
@@ -60,7 +63,6 @@ export interface Settings {
 export interface Integration {
   browsers: { browser: string; registered: boolean }[];
   extensionDir: string;
-  chromeExtensionId: string;
 }
 
 export const usable = (i: NetIf) => i.up && i.gateway && !!i.ip;

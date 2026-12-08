@@ -21,30 +21,18 @@ export function eta(left: number, bps: number): string {
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m left`;
 }
 
-/** Each network link keeps one colour everywhere in the app. */
-const LINK_COLORS = ["#4f8cff", "#22c55e", "#f59e0b", "#e879f9", "#06b6d4", "#f97316"];
+/** Each network link keeps one colour for the session: validated slots, assigned in order, never cycled. */
+const SLOTS = 4;
 const linkSlots = new Map<string, number>();
 export function linkColor(id: string | null | undefined): string {
   const key = id ?? "";
   if (!linkSlots.has(key)) linkSlots.set(key, linkSlots.size);
-  return LINK_COLORS[linkSlots.get(key)! % LINK_COLORS.length];
+  const slot = linkSlots.get(key)!;
+  // ponytail: a 5th simultaneous link shares a neutral; links are always named next to the colour.
+  return slot < SLOTS ? `var(--s${slot + 1})` : "var(--muted)";
 }
 
-const KINDS: [RegExp, string, string][] = [
-  [/\.(mp4|mkv|avi|mov|webm|wmv|flv|m4v)$/i, "video", "#a855f7"],
-  [/\.(mp3|flac|wav|aac|ogg|m4a|opus)$/i, "audio", "#22c55e"],
-  [/\.(zip|rar|7z|tar|gz|bz2|xz|zst|tgz)$/i, "archive", "#f59e0b"],
-  [/\.(exe|msi|msix|appx|dmg|pkg|deb|rpm|apk)$/i, "app", "#64748b"],
-  [/\.(iso|img|vhdx?)$/i, "disk", "#0ea5e9"],
-  [/\.(pdf|docx?|xlsx?|pptx?|txt|epub|csv)$/i, "doc", "#ef4444"],
-  [/\.(png|jpe?g|gif|webp|svg|bmp|heic)$/i, "image", "#06b6d4"],
-];
-
-export function fileKind(name: string): { kind: string; color: string; ext: string } {
-  const ext = (name.match(/\.([a-z0-9]{1,5})$/i)?.[1] ?? "").toUpperCase();
-  const hit = KINDS.find(([re]) => re.test(name));
-  return { kind: hit?.[1] ?? "file", color: hit?.[2] ?? "#475569", ext: ext || "FILE" };
-}
+export const fileExt = (name: string) => (name.match(/\.([a-z0-9]{1,5})$/i)?.[1] ?? "file").toUpperCase();
 
 /** Show host and path only: query strings often carry signed tokens. */
 export function shortUrl(url: string): string {
@@ -55,5 +43,24 @@ export function shortUrl(url: string): string {
     return url;
   }
 }
+
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import type { Theme } from "./api";
+
+const darkQuery = matchMedia("(prefers-color-scheme: dark)");
+let chosen: Theme = (localStorage.getItem("theme") as Theme) ?? "system";
+const paint = () => {
+  document.documentElement.dataset.theme = chosen === "system" ? (darkQuery.matches ? "dark" : "light") : chosen;
+};
+darkQuery.addEventListener("change", paint);
+
+/** Apply a theme to the page and the window frame; remembered so the next start paints right away. */
+export function applyTheme(theme: Theme) {
+  chosen = theme;
+  localStorage.setItem("theme", theme);
+  paint();
+  getCurrentWindow().setTheme(theme === "system" ? null : theme).catch(() => {});
+}
+paint();
 
 export const looksLikeUrl = (s: string) => /^https?:\/\/\S+$/i.test(s.trim());

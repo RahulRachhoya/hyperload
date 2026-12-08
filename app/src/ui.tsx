@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import type { Status } from "./api";
 
 const PATHS: Record<string, ReactNode> = {
@@ -23,6 +23,10 @@ const PATHS: Record<string, ReactNode> = {
   check: <><path d="m5 12 5 5 9-10" /></>,
   alert: <><path d="M12 8v5M12 16.5v.5" /><path d="M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" /></>,
   bolt: <><path d="M13 2 4 14h7l-1 8 9-12h-7z" /></>,
+  sun: <><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" /></>,
+  moon: <><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" /></>,
+  monitor: <><rect x="3" y="4" width="18" height="12" rx="2" /><path d="M8 20h8M12 16v4" /></>,
+  store: <><path d="M4 9h16l-1 11H5z" /><path d="M9 9V7a3 3 0 0 1 6 0v2" /></>,
 };
 
 export function Icon({ name, size = 18 }: { name: keyof typeof PATHS | string; size?: number }) {
@@ -61,26 +65,35 @@ const STATUS_LABEL: Record<Status, string> = {
 
 export const StatusPill = ({ status }: { status: Status }) => <span className={`pill pill-${status}`}>{STATUS_LABEL[status]}</span>;
 
-/** Area chart of the last samples; scales to the largest value shown. */
-export function Sparkline({ samples, height = 72 }: { samples: number[]; height?: number }) {
+/** Total speed over the last samples (one per second, newest right). Hover shows the value at that moment. */
+export function Sparkline({ samples, format, height = 90 }: { samples: number[]; format: (v: number) => string; height?: number }) {
+  const [hover, setHover] = useState<number | null>(null);
   const w = 600;
   const max = Math.max(...samples, 1);
-  const pts = samples.map((v, i) => [(i / Math.max(samples.length - 1, 1)) * w, height - 4 - (v / max) * (height - 10)]);
-  const line = pts.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  const x = (i: number) => (i / Math.max(samples.length - 1, 1)) * w;
+  const y = (v: number) => height - 1 - (v / max) * (height - 8);
+  const line = samples.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+  const ago = hover === null ? 0 : samples.length - 1 - hover;
   return (
-    <svg className="spark" viewBox={`0 0 ${w} ${height}`} preserveAspectRatio="none" aria-hidden="true">
-      <defs>
-        <linearGradient id="spark-fill" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0" stopColor="#6d7dff" stopOpacity=".45" />
-          <stop offset="1" stopColor="#6d7dff" stopOpacity="0" />
-        </linearGradient>
-        <linearGradient id="spark-line" x1="0" y1="0" x2="1" y2="0">
-          <stop offset="0" stopColor="#3b82f6" />
-          <stop offset="1" stopColor="#a78bfa" />
-        </linearGradient>
-      </defs>
-      <path d={`${line} L${w},${height} L0,${height} Z`} fill="url(#spark-fill)" />
-      <path d={line} fill="none" stroke="url(#spark-line)" strokeWidth="2.5" vectorEffect="non-scaling-stroke" />
-    </svg>
+    <div
+      className="speed-graph"
+      onMouseMove={(e) => {
+        const r = e.currentTarget.getBoundingClientRect();
+        setHover(Math.round(((e.clientX - r.left) / r.width) * (samples.length - 1)));
+      }}
+      onMouseLeave={() => setHover(null)}
+    >
+      <svg className="spark" viewBox={`0 0 ${w} ${height}`} preserveAspectRatio="none" role="img" aria-label="Total speed, last 90 seconds">
+        <path className="area" d={`${line} L${w},${height} L0,${height} Z`} />
+        <line className="base" x1="0" x2={w} y1={height - 0.5} y2={height - 0.5} vectorEffect="non-scaling-stroke" />
+        <path className="line" d={line} vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
+        {hover !== null && <line className="cross" x1={x(hover)} x2={x(hover)} y1="0" y2={height} vectorEffect="non-scaling-stroke" />}
+      </svg>
+      {hover !== null && (
+        <span className="spark-tip" style={{ left: `${(hover / Math.max(samples.length - 1, 1)) * 100}%` }}>
+          {format(samples[hover])} · {ago ? `${ago}s ago` : "now"}
+        </span>
+      )}
+    </div>
   );
 }
